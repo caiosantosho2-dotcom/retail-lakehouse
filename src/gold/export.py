@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -360,6 +361,8 @@ def montar_manifest(con, cfg: dict, pasta: Path, arquivos: list[tuple[Arquivo, s
         "janelas": janelas,
         "lakehouse_commit": git("rev-parse", "HEAD"),
         "lakehouse_sujo": bool(git("status", "--porcelain")),
+        # G57: as etapas da rodada do `python -m src.pipeline` que gerou esta exportação; nulo se rodou fora do pipeline
+        "pipeline_etapas": os.environ["PIPELINE_ETAPAS"].split(",") if os.environ.get("PIPELINE_ETAPAS") else None,
         "silver_versoes": versoes,
         "modelo": {
             "limiar_alerta": ch["limiar"], "corte_medio": round(ch["limiar"] / 2, 4),

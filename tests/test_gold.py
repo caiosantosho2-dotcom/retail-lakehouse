@@ -558,6 +558,15 @@ def test_gold_de_outra_versao_da_silver_nao_exporta(exportado, monkeypatch, caps
     assert "rode `python -m src.gold.build`" in capsys.readouterr().out
 
 
+def test_manifest_registra_as_etapas_do_pipeline(exportado, cfg, monkeypatch):
+    pasta = cfg["paths"]["export"]
+    assert json.loads((pasta / "manifest.json").read_text(encoding="utf-8"))["pipeline_etapas"] is None   # fora do pipeline
+    monkeypatch.setenv("PIPELINE_ETAPAS", "gold,export,reconcile")
+    assert export.main(["--config", str(exportado)]) == 0
+    m = json.loads((pasta / "manifest.json").read_text(encoding="utf-8"))
+    assert m["pipeline_etapas"] == ["gold", "export", "reconcile"] and export.validar(pasta, cfg) == []
+
+
 def test_igualdade_da_conferencia():
     assert reconcile.igual(7, 7.0) and reconcile.igual(None, None) and reconcile.igual({"a": [1, 2]}, {"a": [1, 2.0]})
     assert not reconcile.igual(True, 1) and not reconcile.igual(0.1 + 0.2, 0.3)

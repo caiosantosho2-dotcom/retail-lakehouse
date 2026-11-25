@@ -181,6 +181,11 @@
     "lakehouse_sujo": {
       "type": "boolean"
     },
+    "pipeline_etapas": {
+      "type": ["array", "null"],
+      "items": {"enum": ["bronze", "silver", "gold", "export", "reconcile"]},
+      "description": "G57: etapas da rodada do pipeline que gerou a exportação, na ordem; nulo fora do pipeline. Opcional"
+    },
     "silver_versoes": {
       "type": "object",
       "minProperties": 1,
