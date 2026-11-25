@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vazamento_campanhas.json",
+  "description": "contrato 5.2: os N primeiros pares por segmento e o teste histórico (G53, só no segmento 'todos')",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "grao",
+    "linhas"
+  ],
+  "properties": {
+    "grao": {
+      "type": "string",
+      "minLength": 1
+    },
+    "linhas": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "campanhas",
+          "segmento",
+          "pares",
+          "clientes_unicos",
+          "valor_potencial_total",
+          "hist_adocao_sinalizados",
+          "hist_adocao_demais_bruta",
+          "hist_adocao_demais_ajustada",
+          "hist_diferenca_pp",
+          "hist_ic95_inf",
+          "hist_ic95_sup"
+        ],
+        "properties": {
+          "campanhas": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "segmento": {
+            "enum": [
+              "todos",
+              "Fiéis",
+              "Regulares",
+              "Esporádicos",
+              "Em pausa"
+            ]
+          },
+          "pares": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "subcategoria_a",
+                "subcategoria_b",
+                "departamento_a",
+                "departamento_b"
+              ],
+              "properties": {
+                "subcategoria_a": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "subcategoria_b": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "departamento_a": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "departamento_b": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "description": "os N primeiros pares na ordem do rank; menos que N se não houver elegíveis"
+          },
+          "clientes_unicos": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "clientes distintos sem B em pelo menos um dos N pares"
+          },
+          "valor_potencial_total": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "US$: soma do valor_potencial dos N pares; nulo sem pares"
+          },
+          "hist_adocao_sinalizados": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "teste na foto histórica: fração dos sinalizados (cliente × par) que comprou B depois; só em 'todos'"
+          },
+          "hist_adocao_demais_bruta": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "a mesma fração entre os clientes sem A e sem B; só em 'todos'"
+          },
+          "hist_adocao_demais_ajustada": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "a dos demais padronizada pelos quartis de atividade dos sinalizados; a que o painel compara; só em 'todos'"
+          },
+          "hist_diferenca_pp": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": -100,
+            "maximum": 100,
+            "description": "pontos percentuais: sinalizados − demais ajustada; só em 'todos'"
+          },
+          "hist_ic95_inf": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": -100,
+            "maximum": 100,
+            "description": "pontos percentuais: limite inferior do intervalo de 95% (bootstrap por cliente, 1.000 repetições); só em 'todos'"
+          },
+          "hist_ic95_sup": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": -100,
+            "maximum": 100,
+            "description": "pontos percentuais: limite superior do intervalo de 95%; só em 'todos'"
+          }
+        }
+      }
+    }
+  }
+}

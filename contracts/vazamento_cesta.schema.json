@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vazamento_cesta.json",
+  "description": "contrato 5.2: pares A→B elegíveis por segmento (os 20 primeiros por valor potencial e os que entram nas campanhas); 26 semanas até a foto fixa (G51, G52, G55, G56)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "grao",
+    "linhas"
+  ],
+  "properties": {
+    "grao": {
+      "type": "string",
+      "minLength": 1
+    },
+    "linhas": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subcategoria_a",
+          "subcategoria_b",
+          "departamento_a",
+          "departamento_b",
+          "clientes_a",
+          "clientes_sem_b",
+          "adocao_b_dado_a",
+          "adocao_b_geral",
+          "lift_clientes",
+          "gasto_b_tipico",
+          "valor_potencial",
+          "rank",
+          "ordem_campanha",
+          "segmento"
+        ],
+        "properties": {
+          "subcategoria_a": {
+            "type": "string",
+            "minLength": 1
+          },
+          "subcategoria_b": {
+            "type": "string",
+            "minLength": 1
+          },
+          "departamento_a": {
+            "type": "string",
+            "minLength": 1
+          },
+          "departamento_b": {
+            "type": "string",
+            "minLength": 1
+          },
+          "clientes_a": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "clientes com pelo menos min_cestas_a cestas com A"
+          },
+          "clientes_sem_b": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "compradores de A que não compraram B na janela"
+          },
+          "adocao_b_dado_a": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "adocao_b_geral": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "lift_clientes": {
+            "type": "number",
+            "minimum": 0,
+            "description": "adocao_b_dado_a ÷ adocao_b_geral"
+          },
+          "gasto_b_tipico": {
+            "type": "number",
+            "description": "US$: mediana do faturamento em B entre os compradores de A que levam B"
+          },
+          "valor_potencial": {
+            "type": "number",
+            "description": "US$: clientes_sem_b × gasto_b_tipico; teto, não promessa (G52)"
+          },
+          "rank": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "ordem por valor potencial entre os elegíveis do segmento"
+          },
+          "ordem_campanha": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "ordem das campanhas (G56): a do rank com no máximo 1 par por B; nula quando o par repete um B. As N campanhas são ordem_campanha <= N"
+          },
+          "segmento": {
+            "enum": [
+              "todos",
+              "Fiéis",
+              "Regulares",
+              "Esporádicos",
+              "Em pausa"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -14,6 +14,8 @@ import shutil
 from pathlib import Path
 
 import duckdb
+import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pytest
 import yaml
@@ -31,7 +33,7 @@ _spec.loader.exec_module(espiar)
 MODELOS = ["customer_segment", "rfm_k_evaluation", "rfm_segment_profile", "churn_score", "churn_test_score",
            "churn_classifier", "churn_roc", "clv_segment", "discount_test_pair", "discount_test_segment", "model_summary"]
 FEATURES = ["customer_rfm_features", "churn_features", "clv_features"]
-METRICAS = [n for n, tipo in build.METRICAS if tipo in ("tabela", "por_periodo_departamento", "layout")]
+METRICAS = [n for n, tipo in build.METRICAS if tipo in ("tabela", "por_periodo_departamento", "layout", "intervalo")]
 TABELAS = [f"features/{t}" for t in FEATURES] + [f"models/{t}" for t in MODELOS]
 TODAS = TABELAS + [f"metrics/{t}" for t in METRICAS]
 SEGMENTOS = {"Fiéis", "Regulares", "Esporádicos", "Em pausa"}
@@ -43,6 +45,11 @@ def montar_config(pasta: Path) -> Path:
     real["paths"] = {"raw": "raw", "lake": "lake", "export": "export/painel_v4", "contratos": str(RAIZ / "contracts"),
                      "painel_publicado": "publicado"}
     real["duckdb"] = {"memory_limit": "256MB", "threads": 1}
+    # Vazamento (v5) na silver sintética: só 3 subcategorias e ~250 clientes; com os cortes reais nenhum par seria
+    # elegível. Os cortes menores exercitam a mecânica; as regras com os cortes reais são testadas nos casos à mão.
+    real["gold"]["vazamento"].update({"min_clientes_a": 10, "min_lift_clientes": 0.5})
+    real["gold"]["conferencia"]["vazamento_par"] = {"departamento_a": "GROCERY", "subcategoria_a": "SOUP",
+                                                    "departamento_b": "GROCERY", "subcategoria_b": "BREAD"}
     caminho = pasta / "config.yaml"
     caminho.write_text(yaml.safe_dump(real, allow_unicode=True), encoding="utf-8")
     return caminho
@@ -123,6 +130,9 @@ GRAOS = {
     "metrics/network_characteristic": ["period", "subset", "node_a", "node_b"],
     "metrics/crm_capacity": ["capacity", "objective", "method"],                   # v4.1
     "metrics/department_quadrant": ["period", "subset", "department"],            # v4.1
+    "metrics/basket_gap_pairs": ["segment", "department_a", "subcategory_a", "department_b", "subcategory_b"],   # v5
+    "metrics/basket_gap_customers": ["household_key", "department_a", "subcategory_a", "department_b", "subcategory_b"],
+    "metrics/basket_gap_capacity": ["campaigns", "segment"],
 }
 
 
@@ -516,10 +526,10 @@ def test_compactar_ida_e_volta_feito_a_mao():
 def test_exportacao_valida_todos_os_arquivos_e_o_manifest(exportado, cfg):
     pasta = cfg["paths"]["export"]
     nomes = [n for _, n, _ in export.nomes_arquivos(cfg)]
-    assert len(nomes) == 51 and set(foto(pasta)) == {*nomes, "manifest.json"}
+    assert len(nomes) == 53 and set(foto(pasta)) == {*nomes, "manifest.json"}
     assert export.validar(pasta, cfg) == []
     m = json.loads((pasta / "manifest.json").read_text(encoding="utf-8"))
-    assert m["versao_contrato"] == "5.1" and [a["nome"] for a in m["arquivos"]] == nomes
+    assert m["versao_contrato"] == "5.2" and [a["nome"] for a in m["arquivos"]] == nomes
     assert m["silver_versoes"] == {t: 0 for t in build.SILVER.values()}
     assert not any(pasta.parent.glob("*.tmp")) and not any(pasta.parent.glob("*.old"))
 
@@ -913,3 +923,408 @@ def test_pausas_com_a_populacao_inteira_somam_todas_as_probabilidades(exportado,
     total, quantos = um(con, "SELECT sum(probability), count(*) FROM churn_score")
     assert n == quantos and set(pausas) == {"pauses", "value"}
     assert all(abs(v - total) < 1e-9 for v in pausas.values())
+
+
+# ---------------------------------------------------------------- bloco de vazamento de cesta, v5 (G51-G54)
+
+GAP_SQL = ["_gap_candidate", "_gap_customer_sub", "_gap_customer", "_gap_seasonal", "_gap_directed", "_gap_check", "_gap_customer_pair",
+           "_gap_pair", "basket_gap_pairs", "basket_gap_customers", "_gap_hist_unit", "basket_gap_capacity"]
+
+
+def _vazamento(itens: list[tuple], segmento: dict | None = None, campanhas=(1, 2), min_cestas=3, min_clientes=1,
+               min_lift=0.0, tirar_da_rede=None, grupos: dict | None = None, excluir=(), limite_sazonal=None,
+               max_por_b=None) -> duckdb.DuckDBPyConnection:
+    """Roda os SQL do vazamento sobre um caso feito à mão. itens = (cliente, cesta, semana, subcategoria, faturamento),
+    todos no departamento D. Foto atual 101 (semanas 76–101); foto histórica 85 (60–85), adoção em 86–101.
+    Todo par com pelo menos 1 cesta entra; a rede (_network_pair) é a própria regra na foto atual, menos `tirar_da_rede`."""
+    from decimal import Decimal
+    c = _macros()
+    c.register("_item", pa.table({
+        "household_key": pa.array([i[0] for i in itens], pa.int64()), "basket_id": pa.array([i[1] for i in itens], pa.int64()),
+        "week_no": pa.array([i[2] for i in itens], pa.int32()), "department": ["D"] * len(itens),
+        "commodity_desc": [i[3] for i in itens],
+        "revenue": pa.array([Decimal(str(i[4])) for i in itens], pa.decimal128(18, 4))}))
+    c.execute("CREATE TABLE basket AS SELECT basket_id, any_value(household_key) AS household_key, "
+              "any_value(week_no) AS week_no FROM _item GROUP BY basket_id")
+    clientes = sorted({i[0] for i in itens})
+    segmento = segmento or {}
+    c.register("customer_group", pa.table({"household_key": pa.array(clientes, pa.int64()),
+                                           "segment": [segmento.get(k, "Fiéis") for k in clientes]}))
+    c.register("config_segment", pa.table({"segment": ["Fiéis", "Regulares"], "bit": pa.array([0, 1], pa.int32())}))
+    build.configurar_vazamento(c, {"janela_semanas": 26, "janela_fim": 101, "foto_historica": 85, "teste_fim": 101,
+                                   "campanhas": list(campanhas), "grupos_condicao": grupos or {}, "excluir_como_b": list(excluir),
+                                   "sazonalidade": {"semanas": 52, "top_semanas": 4, "limite": limite_sazonal},
+                                   "max_pares_por_b": max_por_b})
+    c.execute("CREATE TABLE analysis_window AS SELECT 101 AS week_end_current")
+    c.execute("CREATE TABLE dim_period AS SELECT '26s' AS period, 76 AS week_start, 101 AS week_end")
+    for nome, valor, tipo in (("rede_nos", 100, "INTEGER"), ("par_cestas", 1, "INTEGER"), ("periodo_segmento", "26s", "VARCHAR"),
+                              ("vaz_janela_fim", 101, "INTEGER"), ("vaz_janela_semanas", 26, "INTEGER"),
+                              ("vaz_foto_historica", 85, "INTEGER"), ("vaz_min_cestas_a", min_cestas, "INTEGER"),
+                              ("vaz_min_clientes_a", min_clientes, "INTEGER"), ("vaz_min_lift_clientes", min_lift, "DOUBLE")):
+        c.execute(f"SET VARIABLE {nome} = ?::{tipo}", [valor])
+    for nome in GAP_SQL:
+        if nome == "_gap_check":
+            problemas = c.execute(build._sql_metrica(nome)).fetchall()
+            assert problemas == [] or tirar_da_rede, problemas
+            c.execute(f"CREATE TABLE _gap_check AS {build._sql_metrica(nome)}")
+            continue
+        c.execute(f"CREATE TABLE {nome} AS {build._sql_metrica(nome)}")
+        if nome == "_gap_candidate":   # a rede da foto atual = a regra (o build confere a igualdade nos dados reais)
+            c.execute("""CREATE TABLE network_node AS
+                SELECT (row_number() OVER (ORDER BY subcategory) - 1)::INTEGER AS node, 'D' AS department, subcategory
+                FROM (SELECT subcategory_a AS subcategory FROM _gap_candidate WHERE photo = 101
+                      UNION SELECT subcategory_b FROM _gap_candidate WHERE photo = 101)""")
+            c.execute("""CREATE TABLE _network_pair AS
+                SELECT '26s' AS period, 'todos' AS subset, least(a.node, b.node) AS node_a, greatest(a.node, b.node) AS node_b,
+                       false AS small_sample
+                FROM _gap_candidate g JOIN network_node a ON a.subcategory = g.subcategory_a
+                JOIN network_node b ON b.subcategory = g.subcategory_b
+                WHERE g.photo = 101 AND NOT (least(g.subcategory_a, g.subcategory_b) = least($1, $2)
+                                             AND greatest(g.subcategory_a, g.subcategory_b) = greatest($1, $2))""",
+                      list(tirar_da_rede or ("-", "-")))
+    return c
+
+
+def _par(c, a: str, b: str, segmento: str = "todos") -> dict:
+    cur = c.execute("SELECT * FROM basket_gap_pairs WHERE subcategory_a = ? AND subcategory_b = ? AND segment = ?", [a, b, segmento])
+    colunas = [d[0] for d in cur.description]
+    linhas = cur.fetchall()
+    assert len(linhas) == 1, (a, b, segmento, linhas)
+    return dict(zip(colunas, linhas[0]))
+
+
+def _cestas(cliente: int, sub: str, n: int, semana: int = 90, valor: float = 1.0, primeira: int = 0) -> list[tuple]:
+    """n cestas do cliente, cada uma só com a subcategoria `sub` (ids de cesta únicos por cliente e subcategoria)."""
+    base = cliente * 1000 + {"A": 0, "B": 100, "C": 200}[sub] + primeira
+    return [(cliente, base + k, semana, sub, valor) for k in range(n)]
+
+
+def test_vazamento_cliente_com_2_cestas_de_a_nao_conta():
+    itens = (_cestas(1, "A", 3) + _cestas(2, "A", 2)          # 1 compra A (3 cestas); 2 tem só 2 cestas de A
+             + [(3, 3001, 90, "A", 1.0), (3, 3001, 90, "B", 5.0)])   # 3 leva A e B na mesma cesta (o par existe)
+    c = _vazamento(itens)
+    p = _par(c, "A", "B")
+    assert (p["customers_a"], p["customers_a_with_b"], p["customers_without_b"]) == (1, 0, 1)
+    # com mínimo de 2 cestas, o cliente 2 passa a contar
+    p = _par(_vazamento(itens, min_cestas=2), "A", "B")
+    assert (p["customers_a"], p["customers_without_b"]) == (2, 2)
+    assert {k for (k,) in c.execute("SELECT household_key FROM basket_gap_customers WHERE subcategory_a = 'A' AND subcategory_b = 'B'").fetchall()} == {1}
+
+
+def test_vazamento_lift_no_nivel_do_cliente_feito_a_mao():
+    # 5 clientes com compra na janela: 1 e 2 compram A (3 cestas); 1 leva B. 3 compra só B; 4 e 5 só C.
+    itens = (_cestas(1, "A", 3) + [(1, 1500, 90, "A", 1.0), (1, 1500, 90, "B", 10.0)] + _cestas(2, "A", 3)
+             + _cestas(3, "B", 1) + _cestas(4, "C", 1) + _cestas(5, "C", 1))
+    p = _par(_vazamento(itens), "A", "B")
+    assert p["customers_with_purchase_window"] == 5 and p["customers_b"] == 2
+    assert p["adoption_b_given_a"] == 0.5 and abs(p["adoption_b_overall"] - 0.4) < 1e-12
+    assert abs(p["lift_customers"] - 0.5 / 0.4) < 1e-12                      # 1,25
+    assert p["eligible"] and p["rank"] is not None
+    # lift mínimo 1,5: o par sai dos elegíveis e perde o rank
+    p = _par(_vazamento(itens, min_lift=1.5), "A", "B")
+    assert not p["eligible"] and p["rank"] is None
+    # mínimo de compradores de A acima de 2: também sai
+    assert not _par(_vazamento(itens, min_clientes=3), "A", "B")["eligible"]
+
+
+def test_vazamento_mediana_do_gasto_em_b_com_numero_impar_e_par():
+    from decimal import Decimal
+    def caso(gastos):
+        itens = []
+        for k, g in enumerate(gastos, start=1):
+            itens += _cestas(k, "A", 3) + [(k, k * 1000, 90, "B", g)]       # B na mesma cesta de um A
+        itens += _cestas(99, "A", 3)                                         # um comprador de A sem B
+        return _par(_vazamento(itens), "A", "B")
+    p = caso([10, 30, 20])                                                   # ímpar: o do meio
+    assert p["typical_spend_b"] == Decimal("20") and p["customers_without_b"] == 1
+    assert p["potential_value"] == Decimal("20")
+    p = caso([10, 40, 30, 20.5])                                             # par: média dos dois do meio
+    assert p["typical_spend_b"] == Decimal("25.25")
+    assert p["potential_value"] == Decimal("25.25")
+
+
+def test_vazamento_clientes_unicos_sem_dupla_contagem_e_valor_total():
+    # O cliente 1 compra A e não leva nem B nem C: está nos dois pares, mas conta uma vez só.
+    # O cliente 2 leva A, B e C (dá o gasto típico); o 3 só tem A e B (sem C).
+    itens = (_cestas(1, "A", 3) + _cestas(2, "A", 3)
+             + [(2, 2500, 90, "A", 1.0), (2, 2500, 90, "B", 8.0), (2, 2500, 90, "C", 4.0)]
+             + _cestas(3, "A", 3) + [(3, 3500, 90, "A", 1.0), (3, 3500, 90, "B", 8.0)])
+    c = _vazamento(itens, campanhas=(1, 2))
+    ab, ac = _par(c, "A", "B"), _par(c, "A", "C")
+    assert (ab["customers_without_b"], ac["customers_without_b"]) == (1, 2)
+    assert (ab["potential_value"], ac["potential_value"]) == (8, 8)       # 1 × 8 e 2 × 4
+    linhas = {(n, s): (u, total, pares) for n, s, u, total, pares in c.execute(
+        "SELECT campaigns, segment, unique_customers, potential_value_total, pairs_n FROM basket_gap_capacity").fetchall()}
+    # 2 campanhas: A→B e A→C (B→A, C→A etc. não têm comprador de B ou C sem A com 3 cestas). Clientes sem B ou sem C: 1 e 3.
+    assert linhas[(2, "todos")] == (2, 16, 2)
+    soma = ab["customers_without_b"] + ac["customers_without_b"]
+    assert linhas[(2, "todos")][0] < soma                                  # 2 < 3: o cliente 1 não conta duas vezes
+    assert linhas[(1, "todos")][2] == 1
+
+
+def test_vazamento_segmentos_somam_o_todos_e_teste_so_no_todos():
+    itens = (_cestas(1, "A", 3) + _cestas(2, "A", 3) + [(2, 2500, 90, "A", 1.0), (2, 2500, 90, "B", 8.0)]
+             + _cestas(3, "A", 3) + _cestas(4, "B", 1))
+    c = _vazamento(itens, segmento={1: "Fiéis", 2: "Regulares", 3: "Sem segmento"})
+    # o cliente 3, sem segmento, entra só no 'todos'; na foto atual ele não está nos 4 segmentos
+    t, f, r = _par(c, "A", "B"), _par(c, "A", "B", "Fiéis"), _par(c, "A", "B", "Regulares")
+    assert t["customers_a"] == 3 and f["customers_a"] + r["customers_a"] == 2
+    hist = c.execute("""SELECT segment, hist_adoption_flagged, hist_adoption_others_raw, hist_adoption_others_adjusted
+                        FROM basket_gap_capacity WHERE segment <> 'todos'""").fetchall()
+    assert hist and all(h[1:] == (None, None, None) for h in hist)
+
+
+def _caso_historico(depois: list[tuple]) -> list[tuple]:
+    """Foto 85 (semanas 60–85): f1 e f2 compram A (3 cestas) e não B; b1 compra A e B; o1, o2 (1 cesta de C) e o3, o4
+    (3 cestas de C) não compram nem A nem B. Quartis de cestas: {1, 1, 3, 3, 3, 3, 3} -> cortes 2, 3, 3; 1 cesta = 1º
+    quartil, 3 cestas = 2º. Um cliente na foto atual (z) mantém o par A-B na rede de hoje."""
+    f1, f2, b1, o1, o2, o3, o4, z = 11, 12, 13, 21, 22, 23, 24, 31
+    itens = (_cestas(f1, "A", 3, semana=70) + _cestas(f2, "A", 3, semana=70)
+             + _cestas(b1, "A", 2, semana=70) + [(b1, 13999, 70, "A", 1.0), (b1, 13999, 70, "B", 6.0)]
+             + _cestas(o1, "C", 1, semana=70) + _cestas(o2, "C", 1, semana=70)
+             + _cestas(o3, "C", 3, semana=70) + _cestas(o4, "C", 3, semana=70)
+             + _cestas(z, "A", 2, semana=95) + [(z, 31999, 95, "A", 1.0), (z, 31999, 95, "B", 6.0)])
+    return itens + depois
+
+
+def test_vazamento_teste_historico_bruta_e_ajustada_diferem_feito_a_mao():
+    # depois da foto: f1 compra B (sinalizados: 1 de 2); o1 e o2 compram B (demais: 2 de 4), o3 e o4 não.
+    depois = [(11, 11900, 90, "B", 5.0), (21, 21900, 90, "B", 5.0), (22, 22900, 90, "B", 5.0)]
+    c = _vazamento(_caso_historico(depois), campanhas=(1,))
+    linha = c.execute("""SELECT hist_flagged, hist_others, hist_adoption_flagged, hist_adoption_others_raw,
+                                hist_adoption_others_adjusted FROM basket_gap_capacity WHERE segment = 'todos'""").fetchall()
+    # O par da foto 85 com maior valor é A→B (o único com comprador de B). 2 sinalizados e 4 demais (cliente × par).
+    assert linha == [(2, 4, 0.5, 0.5, 0.0)]
+    # bruta 0,5: 2 de 4 demais adotaram. Ajustada 0: os sinalizados estão todos no 2º quartil, onde nenhum dos demais
+    # (o3, o4) adotou; os que adotaram (o1, o2) são do 1º quartil e pesam zero.
+
+
+def test_vazamento_teste_historico_nao_usa_dado_posterior_a_foto():
+    depois = [(11, 11900, 90, "B", 5.0)]
+    base = _vazamento(_caso_historico(depois), campanhas=(1,))
+    # Depois da foto, o2 passa a comprar muito A e f2 vira grande comprador de C: nada disso muda quem foi sinalizado,
+    # os pares escolhidos, os quartis nem os demais; só a adoção de B depois da foto conta.
+    extra = _cestas(22, "A", 5, semana=88) + _cestas(12, "C", 6, semana=88)
+    outro = _vazamento(_caso_historico(depois + extra), campanhas=(1,))
+    sql = """SELECT hist_pairs, hist_flagged, hist_others, hist_adoption_flagged, hist_adoption_others_raw,
+                    hist_adoption_others_adjusted FROM basket_gap_capacity WHERE segment = 'todos'"""
+    assert base.execute(sql).fetchall() == outro.execute(sql).fetchall()
+    assert base.execute("SELECT count(*) FROM _gap_customer WHERE photo = 85").fetchall() == \
+           outro.execute("SELECT count(*) FROM _gap_customer WHERE photo = 85").fetchall()
+
+
+def test_vazamento_regra_que_nao_reproduz_a_rede_para_a_gold():
+    itens = _cestas(1, "A", 3) + [(2, 2001, 90, "A", 1.0), (2, 2001, 90, "B", 5.0)]
+    c = _vazamento(itens, tirar_da_rede=("A", "B"))
+    problemas = [p for (p,) in c.execute("SELECT * FROM _gap_check").fetchall()]
+    assert any("regra refeita que não está na rede" in p for p in problemas), problemas
+
+
+def test_vazamento_macros_feitas_a_mao():
+    c = _macros()
+    casos = {"adoption_rate(1, 4)": 0.25, "adoption_rate(1, 0)": None, "lift_customers(0.5, 0.25)": 2.0,
+             "lift_customers(0.5, 0)": None, "median_middle(2, 3)": 2.5, "potential_value(3, 2.5)": 7.5,
+             "standardized_rate(1.5, 3)": 0.5}
+    for expressao, esperado in casos.items():
+        valor = c.execute(f"SELECT {expressao}").fetchall()[0][0]
+        assert (valor is None) if esperado is None else abs(float(valor) - esperado) < 1e-12, expressao
+    assert [c.execute(f"SELECT is_median_position({p}, {n})").fetchall()[0][0] for n, p in ((3, 2), (3, 1), (4, 2), (4, 3), (4, 1))] \
+        == [True, False, True, True, False]
+
+
+def test_vazamento_na_gold_sintetica(cfg, con):
+    v = cfg["gold"]["vazamento"]
+    linhas = con.execute("SELECT campaigns, segment FROM basket_gap_capacity").fetchall()
+    assert {n for n, _ in linhas} == set(v["campanhas"]) and {s for _, s in linhas} >= {"todos"}
+    assert um(con, "SELECT count(*) FROM basket_gap_pairs WHERE customers_a <> customers_a_with_b + customers_without_b")[0] == 0
+    assert um(con, f"SELECT count(*) FROM basket_gap_pairs WHERE eligible AND lift_customers < {v['min_lift_clientes']}")[0] == 0
+    assert um(con, "SELECT count(*) FROM basket_gap_pairs WHERE eligible")[0] > 0
+    assert um(con, "SELECT count(*) FROM basket_gap_capacity WHERE segment <> 'todos' AND hist_adoption_flagged IS NOT NULL")[0] == 0
+
+
+def test_contrato_5_2_arquivos_novos_e_manifest(exportado, cfg, tmp_path):
+    pasta = cfg["paths"]["export"]
+    nomes = [n for _, n, _ in export.nomes_arquivos(cfg)]
+    assert {"vazamento_cesta.json", "vazamento_campanhas.json"} <= set(nomes)
+    assert {a.carga for a in export.ARQUIVOS if a.base.startswith("vazamento")} == {"produtos"}
+    cesta = json.loads((pasta / "vazamento_cesta.json").read_text(encoding="utf-8"))["linhas"]
+    assert list(cesta[0]) == ["subcategoria_a", "subcategoria_b", "departamento_a", "departamento_b", "clientes_a", "clientes_sem_b",
+                              "adocao_b_dado_a", "adocao_b_geral", "lift_clientes", "gasto_b_tipico", "valor_potencial", "rank",
+                              "ordem_campanha", "segmento"]
+    assert cesta[0]["segmento"] == "todos" and cesta[0]["rank"] == 1
+    maior = max(cfg["gold"]["vazamento"]["campanhas"])
+    assert all(l["rank"] <= cfg["gold"]["vazamento"]["exportar_top"] or (l["ordem_campanha"] or 99) <= maior for l in cesta)
+    camp = json.loads((pasta / "vazamento_campanhas.json").read_text(encoding="utf-8"))["linhas"]
+    assert list(camp[0]) == ["campanhas", "segmento", "pares", "clientes_unicos", "valor_potencial_total", "hist_adocao_sinalizados",
+                             "hist_adocao_demais_bruta", "hist_adocao_demais_ajustada", "hist_diferenca_pp", "hist_ic95_inf",
+                             "hist_ic95_sup"]
+    for l in camp:   # o intervalo existe se e só se a diferença existe
+        assert (l["hist_ic95_inf"] is None) == (l["hist_ic95_sup"] is None) == (l["hist_diferenca_pp"] is None)
+    assert [(l["campanhas"], l["segmento"]) for l in camp[:3]] == [(3, "todos"), (5, "todos"), (10, "todos")]
+    m = json.loads((pasta / "manifest.json").read_text(encoding="utf-8"))
+    assert m["versao_contrato"] == "5.2" and m["parametros_vazamento"]["min_cestas_a"] == 3
+    pv = m["parametros_vazamento"]
+    assert pv["bootstrap_repeticoes"] == 1000 and pv["grupos_condicao"] == cfg["gold"]["vazamento"]["grupos_condicao"]
+    assert "INFANT FORMULA" in pv["excluir_como_b"] and pv["max_pares_por_b"] == 1
+    assert pv["sazonalidade"] == {"semanas": 52, "top_semanas": 4, "limite": cfg["gold"]["vazamento"]["sazonalidade"]["limite"]}
+    assert m["parametros_vazamento"]["teste"] == {"foto": 85, "semana_ini": 60, "adocao_ini": 86, "adocao_fim": 101,
+                                                  "ajuste": "padronização direta pelos quartis de cestas na janela da foto"}
+    # o validador recusa um manifest 5.1 (o painel 5.1 não conhece os arquivos novos)
+    copia = tmp_path / "copia"
+    shutil.copytree(pasta, copia)
+    m["versao_contrato"] = "5.1"
+    (copia / "manifest.json").write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    assert any(e.startswith("manifest.json: versao_contrato") for e in export.validar(copia, cfg))
+
+
+def test_contrato_5_2_so_acrescenta():
+    # Os contratos de dados do 5.1 não mudam: no manifest, só a versão e a seção parametros_vazamento.
+    import subprocess
+    anteriores = subprocess.run(["git", "ls-tree", "--name-only", "a13034a", "contracts/"], cwd=RAIZ, capture_output=True,
+                                text=True)
+    if anteriores.returncode != 0:
+        pytest.skip("sem o histórico do git")
+    for caminho in anteriores.stdout.split():
+        antes = json.loads(subprocess.run(["git", "show", f"a13034a:{caminho}"], cwd=RAIZ, capture_output=True,
+                                          text=True, encoding="utf-8").stdout)
+        agora = json.loads((RAIZ / caminho).read_text(encoding="utf-8"))
+        if caminho.endswith("manifest.schema.json"):
+            assert agora["properties"]["versao_contrato"] == {"const": "5.2"}
+            agora["properties"]["versao_contrato"] = {"const": "5.1"}
+            del agora["properties"]["parametros_vazamento"]
+            agora["required"].remove("parametros_vazamento")
+        assert agora == antes, caminho
+
+
+def test_conferencia_do_vazamento_por_outro_caminho(exportado, cfg):
+    c = reconcile.Caminho2(cfg)
+    pasta = cfg["paths"]["export"]
+    try:
+        cesta, camp = (export.expandir(json.loads((pasta / f"{n}.json").read_text(encoding="utf-8"))) for n in reconcile.NOVOS_V5)
+        checks = c.vazamento(cesta, camp)
+        assert checks and all(x["ok"] for x in checks), [x for x in checks if not x["ok"]]
+        assert any("SOUP -> BREAD" in x["nome"] for x in checks)
+        # um número estragado é acusado
+        camp[0]["clientes_unicos"] = 10 ** 9
+        assert not all(x["ok"] for x in c.vazamento(cesta, camp))
+    finally:
+        c.con.close()
+
+
+def test_vazamento_regra_de_condicao_nas_duas_fotos():
+    # Grupo de condição {B, C}: B só é alvo quando A é do grupo. C → B passa; A → B não; B → A passa (A não é de grupo).
+    def bloco(semana, base):
+        return ([(1, base + 1, semana, "C", 1.0), (1, base + 1, semana, "B", 5.0)] + _cestas(1, "C", 3, semana, primeira=base)
+                + [(2, base + 2, semana, "A", 1.0), (2, base + 2, semana, "B", 5.0)] + _cestas(2, "A", 3, semana, primeira=base)
+                + [(3, base + 3, semana, "B", 1.0), (3, base + 3, semana, "A", 5.0)] + _cestas(3, "B", 3, semana, primeira=base))
+    c = _vazamento(bloco(70, 10) + bloco(95, 50), grupos={"g": ["B", "C"]})
+    linhas = {(f, a, b): (ok, el) for f, a, b, ok, el in c.execute(
+        "SELECT photo, subcategory_a, subcategory_b, condition_ok, eligible FROM _gap_pair WHERE segment = 'todos'").fetchall()}
+    for foto in (101, 85):
+        assert linhas[(foto, "A", "B")] == (False, False), foto
+        assert linhas[(foto, "C", "B")][0] and linhas[(foto, "B", "A")][0], foto
+    # sem grupos, A → B volta a ser elegível
+    sem = _vazamento(bloco(70, 10) + bloco(95, 50))
+    assert sem.execute("""SELECT condition_ok, eligible FROM basket_gap_pairs
+                          WHERE segment = 'todos' AND subcategory_a = 'A' AND subcategory_b = 'B'""").fetchall() == [(True, True)]
+
+
+def _unidades(c) -> tuple:
+    u = c.execute("SELECT campaigns, household_key, activity_quartile, flagged, adopted FROM _gap_hist_unit").df()
+    clientes = np.array([k for (k,) in c.execute("""SELECT household_key FROM _gap_customer
+                                                    WHERE photo = 85 AND segment = 'todos' ORDER BY 1""").fetchall()])
+    return u, clientes
+
+
+def test_vazamento_bootstrap_com_peso_1_da_a_diferenca_da_gold():
+    depois = [(11, 11900, 90, "B", 5.0), (21, 21900, 90, "B", 5.0), (22, 22900, 90, "B", 5.0)]
+    c = _vazamento(_caso_historico(depois), campanhas=(1,))
+    u, clientes = _unidades(c)
+    d = build.diferenca_por_peso(u, clientes, np.ones((1, len(clientes)), dtype=np.int64))
+    gold = c.execute("SELECT hist_difference_pp FROM basket_gap_capacity WHERE segment = 'todos'").fetchall()[0][0]
+    assert gold == 50.0 and abs(d[1][0] - gold) < 1e-12       # 100 × (0,5 − 0)
+
+
+def test_vazamento_bootstrap_reamostra_clientes_e_nao_linhas():
+    # Peso 2 num cliente = todas as linhas cliente × par dele contadas duas vezes, nunca só uma delas.
+    depois = [(11, 11900, 90, "B", 5.0), (21, 21900, 90, "B", 5.0)]
+    c = _vazamento(_caso_historico(depois), campanhas=(1,))
+    u, clientes = _unidades(c)
+    pesos = np.ones((1, len(clientes)), dtype=np.int64)
+    pesos[0, list(clientes).index(11)] = 2
+    duplicado = pd.concat([u, u[u["household_key"] == 11]])
+    um_peso = np.ones((1, len(clientes)), dtype=np.int64)
+    assert build.diferenca_por_peso(u, clientes, pesos)[1][0] == build.diferenca_por_peso(duplicado, clientes, um_peso)[1][0]
+
+
+def test_vazamento_intervalo_igual_com_a_mesma_semente():
+    depois = [(11, 11900, 90, "B", 5.0), (21, 21900, 90, "B", 5.0), (22, 22900, 90, "B", 5.0)]
+    def rodar(semente):
+        c = _vazamento(_caso_historico(depois), campanhas=(1,))
+        build.intervalo_vazamento(c, {"gold": {"vazamento": {"bootstrap_semente": semente, "bootstrap_repeticoes": 200}}})
+        return c.execute("""SELECT hist_ci95_low, hist_ci95_high, hist_bootstrap_valid
+                            FROM basket_gap_capacity WHERE segment = 'todos'""").fetchall()
+    a, b = rodar(42), rodar(42)
+    assert a == b and a[0][0] <= a[0][1] and a[0][2] is not None
+    assert rodar(7) != a
+
+
+def test_vazamento_intervalo_na_gold_sintetica(con):
+    linhas = con.execute("""SELECT hist_difference_pp, hist_ci95_low, hist_ci95_high, hist_bootstrap_valid FROM basket_gap_capacity
+                            WHERE segment = 'todos'""").fetchall()
+    # Na silver sintética todo cliente compra SOUP em toda cesta: não há "demais" (sem A e sem B) para comparar, então a
+    # diferença e o intervalo ficam nulos. O intervalo com números é testado nos casos à mão.
+    assert linhas and all((l[0] is None) == (l[1] is None) == (l[2] is None) for l in linhas)
+    assert all(l[1] <= l[2] and l[3] == 1000 for l in linhas if l[0] is not None)
+    assert um(con, "SELECT count(*) FROM basket_gap_capacity WHERE segment <> 'todos' AND hist_ci95_low IS NOT NULL")[0] == 0
+
+
+
+def test_vazamento_lista_de_exclusao_vale_ate_dentro_do_grupo():
+    # B no grupo {B, C} e na lista de exclusão: C → B não entra, mesmo com A do grupo; B continua podendo ser A.
+    itens = ([(1, 11, 90, "C", 1.0), (1, 11, 90, "B", 5.0)] + _cestas(1, "C", 3) + _cestas(2, "C", 3)
+             + [(3, 13, 90, "B", 1.0), (3, 13, 90, "C", 5.0)] + _cestas(3, "B", 3) + _cestas(4, "B", 3))
+    c = _vazamento(itens, grupos={"g": ["B", "C"]}, excluir=["B"])
+    cb, bc = _par(c, "C", "B"), _par(c, "B", "C")
+    assert cb["condition_ok"] and cb["excluded_b"] and not cb["eligible"] and cb["rank"] is None
+    assert not bc["excluded_b"] and bc["eligible"]
+    assert _par(_vazamento(itens, grupos={"g": ["B", "C"]}), "C", "B")["eligible"]   # sem a lista, entra
+
+
+def test_vazamento_sazonalidade_por_foto_sem_dado_posterior():
+    # B: venda concentrada numa semana dentro das 52 até a foto atual: 99 na semana 60 e 1 em cada uma das semanas 55,
+    # 70, 80, 90 e 95 (total 104). As 4 maiores somam 99 + 1 + 1 + 1 = 102, então a fração é 102 ÷ 104 na foto 101.
+    # C vende 1 em cada uma das 52 semanas (uniforme).
+    itens = ([(1, 11, 90, "A", 1.0), (1, 11, 90, "B", 1.0)] + _cestas(1, "A", 3) + _cestas(2, "A", 3)
+             + [(9, 9000 + k, s, "B", 1.0) for k, s in enumerate((55, 70, 80, 95))] + [(9, 9100, 60, "B", 99.0)]
+             + [(8, 8000 + s, s, "C", 1.0) for s in range(50, 102)])
+    sem = _par(_vazamento(itens), "A", "B")
+    assert sem["eligible"] and abs(sem["season_share_b"] - 102 / 104) < 1e-12 and not sem["seasonal_b"]
+    com = _par(_vazamento(itens, limite_sazonal=0.25), "A", "B")
+    assert com["seasonal_b"] and not com["eligible"]
+    c = _vazamento(itens, limite_sazonal=0.25)
+    fr = dict(((f, s), x) for f, s, x in c.execute("SELECT photo, subcategory, season_share FROM _gap_seasonal").fetchall())
+    assert abs(fr[(101, "C")] - 4 / 52) < 1e-12                        # uniforme: 4 de 52 semanas
+    # na foto 85 (semanas 34–85), só as semanas 55, 60, 70 e 80 contam; a venda de B depois da foto não entra
+    antes = fr[(85, "B")]
+    extra = [(9, 9200, 96, "B", 500.0)]                                 # pico enorme depois da foto
+    c2 = _vazamento(itens + extra, limite_sazonal=0.25)
+    assert c2.execute("SELECT season_share FROM _gap_seasonal WHERE photo = 85 AND subcategory = 'B'").fetchall()[0][0] == antes
+    assert antes == 1.0                                                 # 4 semanas com venda: todas entre as 4 maiores
+
+
+def test_vazamento_diversidade_no_maximo_um_par_por_b():
+    itens = (_cestas(1, "A", 3) + [(1, 1500, 90, "A", 1.0), (1, 1500, 90, "B", 10.0)] + _cestas(2, "A", 3)
+             + _cestas(3, "C", 3) + [(3, 3500, 90, "C", 1.0), (3, 3500, 90, "B", 10.0)] + _cestas(4, "C", 3)
+             + _cestas(6, "A", 3) + [(6, 6500, 90, "A", 1.0), (6, 6500, 90, "D", 4.0)])
+    # valor potencial: A→B 2 × 10 = 20; C→B 1 × 10 = 10; A→D 2 × 4 = 8
+    def ordem(c):
+        return {(a, b): (r, cr) for a, b, r, cr in c.execute("""SELECT subcategory_a, subcategory_b, rank, campaign_rank
+               FROM basket_gap_pairs WHERE segment = 'todos' AND eligible""").fetchall()}
+    livre = ordem(_vazamento(itens, campanhas=(2,)))
+    assert livre[("A", "B")] == (1, 1) and livre[("C", "B")] == (2, 2) and livre[("A", "D")] == (3, 3)
+    c = _vazamento(itens, campanhas=(2,), max_por_b=1)
+    um_por_b = ordem(c)
+    assert um_por_b[("A", "B")] == (1, 1) and um_por_b[("C", "B")] == (2, None) and um_por_b[("A", "D")] == (3, 2)
+    pares = c.execute("SELECT pairs FROM basket_gap_capacity WHERE segment = 'todos'").fetchall()[0][0]
+    assert [(p["subcategory_a"], p["subcategory_b"]) for p in pares] == [("A", "B"), ("A", "D")]

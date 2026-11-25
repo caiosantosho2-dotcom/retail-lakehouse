@@ -22,6 +22,8 @@
   - [x] Conferência contra o gabarito congelado do painel v3 (G44, 03/11/2026)
 - [ ] **Próximo passo: construir o painel v4** no repositório `retail-bi-dashboard`, como consumidor de `export/painel_v4/` (G43). Isso acontece numa sessão aberta lá; este projeto não altera aquele repositório.
 - [x] v4.1, Parte A: gold dos blocos de decisão, contrato 5.1 (G45–G49) → `docs/validacao/v4_1_gold.md`
+- [x] v5, Parte A: gold do bloco "Quem compra A e não leva B", contrato 5.2 (G51–G56) → `docs/validacao/v5_gold.md`
+- [ ] v5, Parte B: bloco no painel, numa sessão aberta no `retail-bi-dashboard` (spec `docs/spec_v5_vazamento_cesta.md`)
 - [ ] v4.1, Parte B: blocos no painel, numa sessão aberta no `retail-bi-dashboard`, com os dois objetivos do bloco 1 (G48)
 - [ ] Configuração do Claude (`CLAUDE.md`, skills, MCP, permissões): ver `claude/todo_configuracao_claude.md`
 - [x] Escrever a spec e o prompt da construção (bronze + `espiar.py` primeiro)
@@ -810,9 +812,91 @@ retail-lakehouse/
   - **Efeito:** cada parcela muda no máximo 5 × 10⁻¹³ (12 casas). A exportação não muda (42 de 43 arquivos, 20 de 20 gabaritos).
   - **Conferido:** duas rodadas seguidas do pipeline deixam as 35 tabelas da gold idênticas (contagem e hash de todas as linhas).
 
+### Bloco "Quem compra A e não leva B", v5 (25/11/2026)
+> Spec: `docs/spec_v5_vazamento_cesta.md`, Parte A. Validação: `docs/validacao/v5_gold.md`. G51–G53 vêm da spec e das decisões do Caio na aprovação do plano (25/11/2026); G54 reúne as decisões pequenas da construção; G55 e G56 são decisões de negócio do Caio na revisão do primeiro resultado (25/11/2026).
+
+- **G51. Definição do vazamento de cesta: `gold/metrics/basket_gap_pairs`, `basket_gap_customers` e `basket_gap_capacity`.**
+  - **Decisão que apoia:** CRM e trade marketing, com 3, 5 ou 10 campanhas. Em quais pares de subcategorias há mais clientes que compram A com frequência e nunca levam B, e quanto isso vale. Ação: ofertar B para quem compra A e não leva B.
+  - **Pares:** os da rede de cestas, sem definição nova. É a `_network_pair` com 26 semanas, todos os clientes e 200 cestas ou mais com o par (2.375 pares), lida nos dois sentidos: A→B e B→A são linhas diferentes (4.750 pares dirigidos).
+  - **Frequência mínima:** o cliente "compra A" se tem pelo menos 3 cestas com A nas 26 semanas até a semana 101 (foto fixa, como o CRM; não segue o período do painel). "Leva B" = pelo menos uma cesta com B na mesma janela.
+  - **Lift no nível do cliente, não da cesta:** adoção de B entre quem compra A ÷ adoção de B entre os clientes com compra na janela. A pergunta é sobre clientes (quem nunca leva B), não sobre cestas. Elegível = pelo menos 100 compradores de A e lift de pelo menos 1,5.
+  - **Uma definição só:** todas as contas ficam em `_gap_pair` (auxiliar), por foto. `basket_gap_pairs` é a foto atual, e o teste histórico usa a mesma consulta na foto 85. As razões passam pelas macros `adoption_rate`, `lift_customers`, `median_middle`, `is_median_position`, `potential_value` e `standardized_rate` (`sql/gold/metricas.sql`).
+  - **Segmento:** o segmento atual (G7), com o "todos" e os 4 segmentos. Na janela 76–101, todo cliente com compra tem segmento, então os 4 somam o "todos" (conferido na A4).
+- **G52. `valor_potencial` é um teto, não uma promessa.** `valor_potencial = clientes_sem_b × gasto_b_tipico`, sendo o gasto típico a mediana do faturamento em B, na janela, entre os compradores de A que levam B.
+  - **Não é causal.** Comprar A não faz o cliente querer B. Quem não leva B pode não precisar dele: no topo da lista estão DOG FOODS e DIAPERS & DISPOSABLES, que dependem de ter cachorro ou bebê.
+  - **A base não tem custo nem margem**, então é faturamento, não lucro.
+  - **A conversão é desconhecida.** O teto supõe que todo cliente sem B passa a comprar B no gasto típico.
+  - **Por isso o painel diz "até".** Somas e mediana em DECIMAL (G50); a mediana é a do meio, ou a média dos dois do meio quando o número de clientes é par.
+- **G53. Teste histórico na foto 85 (decisões do Caio, 25/11/2026).**
+  - **Nada posterior à foto para escolher.** Pares e clientes saem das 26 semanas até a semana 85 (60–85), e a adoção é medida nas semanas 86–101.
+    - **Pares:** a regra da rede é refeita na janela 60–85: as 80 maiores subcategorias pelo faturamento e 200 cestas ou mais (`_gap_candidate`). A lista de hoje usa dados de depois da foto.
+    - **Mesma regra, conferida:** aplicada na janela até a 101, ela tem de reproduzir exatamente a `_network_pair`. Senão o build para (`_gap_check`, tipo `checagem`). Conferido nos dados reais: reproduz os 2.375 pares.
+  - **Unidade: cliente × par, somando os N pares.**
+    - **Sinalizado:** compra A (3 cestas ou mais) e não tem B na janela 60–85.
+    - **Demais:** cliente com compra na janela 60–85, sem nenhuma cesta de A e sem B.
+    - **Adotou:** comprou B nas semanas 86–101.
+  - **Ajuste por atividade (padronização direta).** Os sinalizados são clientes mais ativos, e isso infla a comparação bruta.
+    - **Quartis:** os clientes com compra na janela 60–85 são divididos em quartis do número de cestas (cortes em `quantile_cont` 0,25, 0,5 e 0,75; quem empata com um corte fica no quartil de baixo).
+    - **Conta:** a adoção dos demais é calculada em cada quartil e ponderada pela distribuição dos sinalizados nos mesmos quartis.
+    - **Na gold e no JSON:** a bruta e a ajustada. O painel compara com a ajustada ("comparado com clientes de atividade parecida").
+    - **Quartil sem "demais":** se algum quartil com sinalizados não tiver nenhum cliente "demais", a ajustada fica nula. Não acontece nos dados reais.
+  - **Intervalo de 95% da diferença (decisão do Caio, 25/11/2026):** `hist_difference_pp` = sinalizados − demais ajustada, em pontos percentuais, com `hist_ci95_low` e `hist_ci95_high`.
+    - **Bootstrap por cliente:** reamostra, com reposição, os clientes com compra na janela 60–85, não as linhas cliente × par, porque o mesmo cliente aparece em vários pares e as linhas não são independentes.
+    - **Repetições e intervalo:** 1.000 repetições; o intervalo vai dos percentis 2,5 a 97,5.
+    - **Gold idêntica entre rodadas (G50):** a semente é fixa no config (`gold.vazamento.bootstrap_semente`). As somas são inteiras até a divisão, então o resultado não depende da ordem.
+    - **Onde é calculado:** no build, em Python (`intervalo_vazamento`; tipo `intervalo` em `METRICAS`), sobre as mesmas linhas de `_gap_hist_unit` que o SQL usa. Com todos os pesos iguais a 1, dá exatamente a `hist_difference_pp` do SQL (há teste). `hist_bootstrap_valid` = repetições com a ajustada definida.
+    - **No painel:** se o intervalo não inclui zero, a frase afirma a diferença; se inclui, diz que ela é pequena demais para afirmar que o sinal é real. O intervalo em si fica no ⓘ.
+  - **Só no segmento "todos".** O segmento atual usa dados de 76–101, posteriores à foto. Nos 4 segmentos, as colunas `hist_*` ficam nulas. Os 44 clientes "Sem segmento" com compra na janela 60–85 entram no "todos".
+- **G54. Decisões pequenas da construção (Claude, 25/11/2026):**
+  - **Nomes da gold em inglês (regra 6),** com os da spec só no JSON: `customers_a`, `customers_a_with_b`, `customers_without_b`, `adoption_b_given_a`, `adoption_b_overall`, `lift_customers`, `typical_spend_b`, `potential_value`, `eligible`, `rank`; na capacidade, `campaigns`, `pairs`, `unique_customers`, `potential_value_total`, `hist_adoption_flagged`, `hist_adoption_others_raw` e `hist_adoption_others_adjusted`.
+  - **"Clientes ativos" da `adocao_b_geral` = `customers_with_purchase_window`:** pelo menos uma cesta (de mercadoria) nas 26 semanas da janela. Não é o `is_active` da base, que exige compra nas últimas 8 semanas. O nome evita a confusão (decisão do Caio).
+  - **Departamento junto da subcategoria** em todas as chaves (`department_a`, `subcategory_a`, ...), como o nó da rede. No desempate do `rank`, depois de `subcategory_a` e `subcategory_b`, vêm os departamentos.
+  - **Grade completa:** `basket_gap_pairs` tem todo par × segmento, mesmo com zero compradores de A no segmento (não elegível, sem `rank`). Assim a soma dos 4 segmentos fecha com o "todos" em toda linha.
+  - **Colunas a mais na gold** (fora do JSON): `customers_with_purchase_window` e `customers_b` nos pares; `pairs_n`, `hist_pairs` (os N pares da foto 85), `hist_flagged` e `hist_others` (quantos cliente × par em cada grupo) na capacidade.
+  - **`basket_gap_customers`** = os compradores de A sem B de cada par elegível do "todos", com o `rank` do par. Grão cliente × par; não é exportada.
+  - **Menos elegíveis que N:** entram os que existem.
+  - **O bloco responde só a "todos" (decisão do Caio, 25/11/2026, opção c).** As linhas por segmento ficam na gold, por transparência, mas o painel usa só "todos", com a etiqueta "todos os clientes".
+    - **Motivo** (vai para o ⓘ do painel):
+      - **Fiéis:** quase todos já compram de tudo, então comprar A não diferencia. 4.710 pares têm 100 compradores de A ou mais, mas só 1 chega ao lift de 1,5.
+      - **Esporádicos e Em pausa:** nenhum par chega a 100 compradores de A (são 426 e 158 clientes com compra na janela).
+  - **Exportação:** `vazamento_cesta.json` com os 20 primeiros por segmento (`gold.vazamento.exportar_top`), mais os pares das campanhas que estiverem além do rank 20 (G56), com a coluna `ordem_campanha`, `pares` como lista de objetos (sem "→" no dado), carga da aba `produtos` (Cestas & Marcas), sem período. O manifest ganhou `parametros_vazamento` (regras e janelas do bloco, para o ⓘ e a Metodologia).
+  - **Contrato 5.2, só acréscimo:** dois contratos novos. No `manifest.schema.json`, a versão passou a 5.2 e entrou a seção nova. Os demais contratos ficaram iguais aos do commit `a13034a`, o último antes da v5 (há teste). O `reconcile` continua comparando os arquivos antigos com o gabarito congelado; os novos são conferidos pela A4 (par de referência em `gold.conferencia.vazamento_par`).
+  - **Ordem no build:** o bloco roda depois de `network_characteristic`, então `_item` e `_network_pair` saem da memória só depois dele.
+- **G55. Pares de condição e lista de exclusão: um CRM responsável (decisão do Caio, 25/11/2026).**
+  - **Problema:** no primeiro resultado, os 2 primeiros pares eram COLD CEREAL → DIAPERS & DISPOSABLES e CANNED JUICES → DIAPERS & DISPOSABLES, e DOG FOODS aparecia em 10 dos 20 primeiros. Quem compra cereal e não compra fralda provavelmente não tem bebê. Não comprar B ali indica não ter a condição, e não comprar em outro lugar. Isso não é vazamento, e a oferta não cria a necessidade.
+  - **Grupos de condição** (`gold.vazamento.grupos_condicao`, nomes de subcategoria como na base):
+    - cachorro: DOG FOODS, PET CARE SUPPLIES;
+    - gato: CAT FOOD, CAT LITTER, PET CARE SUPPLIES;
+    - pássaro: BIRD SEED, PET CARE SUPPLIES;
+    - bebê: DIAPERS & DISPOSABLES, INFANT FORMULA, BABY FOODS, BABYFOOD, BABY HBC, INFANT CARE PRODUCTS;
+    - tabaco: CIGARETTES, CIGARS, TOBACCO OTHER;
+    - álcool: BEERS/ALES, DOMESTIC WINE, IMPORTED WINE, MISC WINE, LIQUOR (quem não compra pode não beber);
+    - higiene feminina: FEMININE HYGIENE.
+  - **Regra:** se B pertence a um grupo, o par só é elegível quando A pertence ao mesmo grupo. DOG TREATS → DOG FOODS entraria; COLD CEREAL → DOG FOODS não entra. Uma subcategoria pode estar em mais de um grupo (PET CARE SUPPLIES); basta A e B terem um em comum. Cachorro e gato ficam separados: quem compra ração de gato e não compra de cachorro não tem cachorro.
+  - **Lista de exclusão** (`gold.vazamento.excluir_como_b`): estas subcategorias nunca são B, nem dentro do próprio grupo. Podem continuar como A.
+    - **Tabaco** (CIGARETTES, CIGARS, TOBACCO OTHER) **e SMOKING CESSATIONS:** ofertar tabaco não é ação de CRM responsável, e oferecer produto para parar de fumar parte de uma suposição de saúde.
+    - **INFANT FORMULA:** promoção comercial restrita (ex.: NBCAL no Brasil).
+    - **FAMILY PLANNING, ADULT INCONTINENCE e COLD AND FLU:** dados de saúde; ofertar com base neles é invasivo. COLD AND FLU também é compra de condição, porque só quem fica doente compra.
+  - **Vale nas duas fotos** (atual e histórica), porque está em `_gap_pair`. Colunas na gold: `condition_ok` e `excluded_b`.
+  - **Conferência (A4):** nenhum par elegível com B de condição e A fora do grupo, e nenhum par elegível com B na lista de exclusão, na gold e no arquivo.
+  - **Hoje, nos 80 nós da rede**, só estas subcategorias afetam o resultado: CIGARETTES, DIAPERS & DISPOSABLES, INFANT FORMULA, CAT FOOD, DOG FOODS, BEERS/ALES, DOMESTIC WINE e COLD AND FLU. As demais entram para a regra valer se a rede mudar.
+- **G56. Sazonalidade e diversidade das campanhas (decisão do Caio, 25/11/2026).**
+  - **Problema:** com a regra de condição, TURKEY ocupava os 10 primeiros pares. TURKEY é sazonal: o pico de venda cai nas semanas 35–36 e 87–88, 52 semanas uma da outra (feriado de Ação de Graças). A janela de 26 semanas e o teste histórico (86–101) pegam o feriado. Quem leva peru só no feriado puxa a adoção para cima, e 10 campanhas viravam "ofereça peru" 10 vezes.
+  - **(c) Sazonalidade por regra, não por lista** (`gold.vazamento.sazonalidade`; `_gap_seasonal`):
+    - **Medida:** para cada subcategoria, a fração do faturamento das 52 semanas até a foto que cai nas 4 semanas de maior venda. Uniforme daria cerca de 7,7%. Nos 80 nós, a mediana é 10,3% e o percentil 90 é 13,3%.
+    - **Limite: 20%** (escolhido pelo Caio sobre a distribuição). Acima dele a subcategoria é sazonal e não entra como B.
+    - **Quem passa:** na foto atual (semanas 50–101), TURKEY (41,9%), SMOKED MEATS (28,6%), BAKING NEEDS (23,1%) e GREETING CARDS/WRAP/PARTY SPLY (20,4%). Na foto histórica (34–85), TURKEY, SMOKED MEATS e BAKING NEEDS. GREETING CARDS fica de fora como B na foto atual por ser compra de ocasião (não é vazamento).
+    - **Mesma regra nas duas fotos, cada uma com os seus dados:** a foto histórica usa as 52 semanas que terminam nela (34–85), sem dado posterior. É esperado que a regra dê resultados diferentes nas duas, como em GREETING CARDS (19,4% na foto 85).
+    - **Conferência (A4):** a fração é refeita direto da silver e comparada com a da gold, e nenhum B elegível passa do limite.
+  - **(b) Diversidade** (`gold.vazamento.max_pares_por_b: 1`):
+    - **Regra:** entre as N campanhas, no máximo 1 par por B. Se o próximo par pelo rank repete um B já escolhido, ele é pulado e o seguinte toma o lugar.
+    - **Na gold:** `campaign_rank` em `basket_gap_pairs`, a ordem das campanhas; nulo no par que repete um B. O `rank` continua sendo a ordem pelo valor potencial.
+    - **Vale para a capacidade e para o teste histórico.** No JSON, `ordem_campanha`.
+    - **Conferência (A4):** as campanhas seguem `ordem_campanha` 1..N, na ordem do rank, sem repetir B.
+
 ## Grãos e dimensões (verificado em 11/11/2026)
 
-**Grãos da gold.** Cada chave é única e sem nulos nos dados reais (35 de 35 tabelas) e tem teste (`GRAOS` em `tests/test_gold.py`; uma tabela nova sem grão declarado faz o teste falhar).
+**Grãos da gold.** Cada chave é única e sem nulos nos dados reais (35 de 35 tabelas em 11/11/2026; mais as 3 do v5 em 25/11/2026, com chave única) e tem teste (`GRAOS` em `tests/test_gold.py`; uma tabela nova sem grão declarado faz o teste falhar).
 
 | Grão | Chave | Tabelas |
 |---|---|---|
@@ -838,6 +922,9 @@ retail-lakehouse/
 | período × subconjunto × par de nós | `period`, `subset`, `node_a`, `node_b` | `metrics/network_link`, `metrics/network_characteristic` |
 | período × subconjunto × nó × vizinho | `period`, `subset`, `node`, `other` | `metrics/network_neighbor` |
 | capacidade × objetivo × método | `capacity`, `objective`, `method` | `metrics/crm_capacity` |
+| segmento × par dirigido de subcategorias (v5) | `segment`, `department_a`, `subcategory_a`, `department_b`, `subcategory_b` | `metrics/basket_gap_pairs` |
+| cliente × par dirigido elegível (v5) | `household_key`, `department_a`, `subcategory_a`, `department_b`, `subcategory_b` | `metrics/basket_gap_customers` |
+| campanhas × segmento (v5) | `campaigns`, `segment` | `metrics/basket_gap_capacity` |
 
 **Matriz de barramento** (quais dimensões cada fato usa; `dim_date` é a conformada):
 
