@@ -15,6 +15,10 @@ Blocos de decisão (contrato 5.1, G45, G46 e G48): acionamento_crm e departament
 São refeitos pelo caminho 2: o faturamento de 26 s até cada foto sai da silver (não das features), a ordenação e as
 contas são escritas aqui, nos dois objetivos, e os quadrantes são remontados a partir da venda. As pausas esperadas com
 N = população inteira rodam o próprio SQL de crm_capacity e têm de dar o gabarito `pausas_esperadas` nos dois objetivos.
+Bloco v5 (contrato 5.2): vazamento_cesta e vazamento_campanhas também não existem no publicado. São conferidos pela A4 da
+spec v5: soma com B e sem B, segmentos somando o 'todos', o par de `gold.conferencia.vazamento_par` refeito direto da
+silver, clientes únicos sem dupla contagem, nenhum par elegível abaixo do lift mínimo ou fora da regra de condição
+(G55) e o intervalo do teste histórico presente e em ordem.
 Termina com código 1 se houver diferença sem explicação ou gabarito que não bate.
 """
 from __future__ import annotations
@@ -33,6 +37,7 @@ from src.gold.export import ARQUIVOS, expandir, nomes_arquivos, schema_de
 
 SECOES_MANIFEST = ["periodo_base", "janelas", "modelo", "parametros_cesta", "parametros_rede", "parametros_laboratorio"]
 NOVOS_V41 = ("acionamento_crm", "departamentos_quadrante")   # contrato 5.1: não existem no gabarito congelado; caminho 2
+NOVOS_V5 = ("vazamento_cesta", "vazamento_campanhas")          # contrato 5.2: idem, conferidos pela A4 (caminho 2)
 
 
 # ---------------------------------------------------------------- caminho 1
@@ -105,7 +110,7 @@ def caminho_1(cfg: dict) -> list[dict]:
     chaves = {a.base: a.chave for a in ARQUIVOS}
     saida = []
     for _, nome, _ in nomes_arquivos(cfg):
-        if schema_de(nome) in ("faturamento_tempo", *NOVOS_V41):
+        if schema_de(nome) in ("faturamento_tempo", *NOVOS_V41, *NOVOS_V5):
             continue
         e = json.loads((exp / nome).read_text(encoding="utf-8"))
         p = json.loads((pub / nome).read_text(encoding="utf-8"))
@@ -146,6 +151,7 @@ class Caminho2:
         registrar_delta(con, "f", caminho_tabela(cfg, "silver", build.SILVER["fact_sales"]))
         registrar_delta(con, "d", caminho_tabela(cfg, "silver", build.SILVER["dim_date"]))
         registrar_delta(con, "pr", caminho_tabela(cfg, "silver", build.SILVER["dim_product"]))
+        registrar_delta(con, "h", caminho_tabela(cfg, "silver", build.SILVER["dim_household"]))
         for t in ["kpi_filtered", "cube_period", "period_comparable_store", "revenue_over_time", "department_risk",
                   "department_segment", "department_quadrant"]:
             registrar_delta(con, t, caminho_tabela(cfg, "gold", f"metrics/{t}"))
@@ -409,6 +415,123 @@ class Caminho2:
         return {"periodo": periodo, "proprio": len(proprio), "exportado": len(exp), "linhas_arquivo": len(exportadas), "iguais": iguais,
                 "primeira": primeira or (f"soma de share != 1 em {fora}" if fora else ""), "soma_share_ok": not fora}
 
+    def vazamento(self, cesta: list[dict], campanhas: list[dict]) -> list[dict]:
+        """A4 (v5): o bloco de vazamento por outro caminho. Devolve uma conferência por linha: {nome, ok, proprio, exportado}."""
+        v, ref = self.cfg["gold"]["vazamento"], self.cfg["gold"]["conferencia"]["vazamento_par"]
+        con, checks = self.con, []
+
+        def check(nome, ok, proprio=None, exportado=None):   # proprio = o valor conferido; exportado = a referência
+            checks.append({"nome": nome, "ok": bool(ok), "proprio": proprio, "exportado": exportado})
+
+        for t in ("basket_gap_pairs", "basket_gap_capacity"):
+            registrar_delta(con, t, caminho_tabela(self.cfg, "gold", f"metrics/{t}"))
+        check("a janela termina na última semana completa", self.fim == v["janela_fim"], self.fim, v["janela_fim"])
+        # 1) clientes_a = com B + sem B, em toda linha da gold e do arquivo
+        n = self.um("SELECT count(*) FROM basket_gap_pairs WHERE customers_a <> customers_a_with_b + customers_without_b")
+        check("clientes_a = com B + sem B (gold, toda linha)", n == 0, n, 0)
+        ruins = [l for l in cesta if l["clientes_a"] < l["clientes_sem_b"]]
+        check("clientes_sem_b <= clientes_a (arquivo)", not ruins, len(ruins), 0)
+        # 2) os 4 segmentos somam o 'todos' (cada cliente tem um segmento só)
+        n = self.um("""
+            WITH s AS (
+                SELECT department_a, subcategory_a, department_b, subcategory_b, segment = 'todos' AS todos,
+                       sum(customers_a) AS a, sum(customers_a_with_b) AS ab, sum(customers_without_b) AS sb,
+                       sum(customers_with_purchase_window) AS w, sum(customers_b) AS b
+                FROM basket_gap_pairs GROUP BY ALL)
+            SELECT count(*) FROM s t JOIN s x USING (department_a, subcategory_a, department_b, subcategory_b)
+            WHERE t.todos AND NOT x.todos AND (t.a, t.ab, t.sb, t.w, t.b) IS DISTINCT FROM (x.a, x.ab, x.sb, x.w, x.b)""")
+        check("4 segmentos somam o 'todos' (5 contagens, todo par)", n == 0, n, 0)
+        # 3) o par de referência refeito direto da silver: compradores de A, sem B e a mediana do gasto em B
+        ini, fim = v["janela_fim"] - v["janela_semanas"] + 1, v["janela_fim"]
+        clientes = con.execute(f"""
+            WITH x AS (
+                SELECT f.household_key, f.basket_id, pr.department, pr.commodity_desc, f.sales_value
+                FROM f JOIN pr USING (product_id) JOIN h USING (household_key)
+                WHERE f.is_merchandise AND h.household_key <> -1 AND f.week_no BETWEEN {ini} AND {fim}),
+            a AS (SELECT household_key FROM x WHERE department = $1 AND commodity_desc = $2
+                  GROUP BY 1 HAVING count(DISTINCT basket_id) >= $5),
+            b AS (SELECT household_key, sum(sales_value) AS gasto FROM x WHERE department = $3 AND commodity_desc = $4 GROUP BY 1)
+            SELECT a.household_key, b.gasto FROM a LEFT JOIN b USING (household_key)""",
+            [ref["departamento_a"], ref["subcategoria_a"], ref["departamento_b"], ref["subcategoria_b"], v["min_cestas_a"]]).fetchall()
+        gastos = [g for _, g in clientes if g is not None]
+        proprio = (len(clientes), len(clientes) - len(gastos), median(gastos) if gastos else None)
+        gold = con.execute("""SELECT customers_a, customers_without_b, typical_spend_b FROM basket_gap_pairs
+                              WHERE segment = 'todos' AND department_a = $1 AND subcategory_a = $2
+                                AND department_b = $3 AND subcategory_b = $4""",
+                           [ref["departamento_a"], ref["subcategoria_a"], ref["departamento_b"], ref["subcategoria_b"]]).fetchall()
+        gold = gold[0] if gold else (None, None, None)
+        nome = f"{ref['subcategoria_a']} -> {ref['subcategoria_b']}, todos"
+        for i, coluna in enumerate(("clientes_a", "clientes_sem_b", "gasto_b_tipico")):
+            check(f"{nome}: {coluna}", proprio[i] is not None and proprio[i] == gold[i],
+                  None if proprio[i] is None else float(proprio[i]), None if gold[i] is None else float(gold[i]))
+        # 4) clientes únicos <= soma de clientes_sem_b dos N pares; os N pares do arquivo são ordem_campanha 1..N, com no
+        # máximo max_pares_por_b pares por B (G56) e na ordem do rank
+        sem_b = {(l["segmento"], l["subcategoria_a"], l["departamento_a"], l["subcategoria_b"], l["departamento_b"]): l
+                 for l in cesta}
+        for c in campanhas:
+            linhas = [sem_b.get((c["segmento"], p["subcategoria_a"], p["departamento_a"], p["subcategoria_b"], p["departamento_b"]))
+                      for p in c["pares"]]
+            soma = sum(l["clientes_sem_b"] for l in linhas if l)
+            ordem_ok = all(l is not None and l["ordem_campanha"] == i + 1 for i, l in enumerate(linhas)) and                 [l["rank"] for l in linhas] == sorted(l["rank"] for l in linhas)
+            por_b = [sum(1 for p in c["pares"] if (p["departamento_b"], p["subcategoria_b"]) == (q["departamento_b"], q["subcategoria_b"]))
+                     for q in c["pares"]]
+            if v.get("max_pares_por_b"):
+                ordem_ok = ordem_ok and all(x <= v["max_pares_por_b"] for x in por_b)
+            check(f"clientes_unicos <= soma de clientes_sem_b, N={c['campanhas']} {c['segmento']}",
+                  ordem_ok and c["clientes_unicos"] <= soma and (soma == 0) == (c["clientes_unicos"] == 0), c["clientes_unicos"], soma)
+            hist = [c[k] for k in ("hist_adocao_sinalizados", "hist_adocao_demais_bruta", "hist_adocao_demais_ajustada")]
+            if c["segmento"] != "todos":
+                check(f"hist_* nulo fora do 'todos', N={c['campanhas']} {c['segmento']}", all(h is None for h in hist), hist, None)
+        # 5) nenhum par elegível com lift abaixo do mínimo (gold e arquivo)
+        n = self.um(f"SELECT count(*) FROM basket_gap_pairs WHERE eligible AND NOT (lift_customers >= {float(v['min_lift_clientes'])})")
+        n += sum(1 for l in cesta if l["lift_clientes"] < v["min_lift_clientes"])
+        check(f"nenhum par elegível com lift_clientes < {v['min_lift_clientes']}", n == 0, n, 0)
+        # 6) regra de condição (G55): nenhum par elegível com B de um grupo de condição e A fora do grupo (gold e arquivo)
+        grupos_de: dict[str, set] = {}
+        for grupo, subs in (v.get("grupos_condicao") or {}).items():
+            for s in subs:
+                grupos_de.setdefault(s, set()).add(grupo)
+        fora = lambda a, b: bool(grupos_de.get(b)) and not (grupos_de[b] & grupos_de.get(a, set()))
+        pares = con.execute("SELECT DISTINCT subcategory_a, subcategory_b FROM basket_gap_pairs WHERE eligible").fetchall()
+        n = sum(1 for a, b in pares if fora(a, b)) + sum(1 for l in cesta if fora(l["subcategoria_a"], l["subcategoria_b"]))
+        check(f"nenhum par elegível com B de condição e A fora do grupo ({len(grupos_de)} subcategorias em grupos)", n == 0, n, 0)
+        # 6b) exclusão (G55): nenhum par elegível com B na lista excluir_como_b (gold e arquivo)
+        excluir = set(v.get("excluir_como_b") or [])
+        n = sum(1 for _, b in pares if b in excluir) + sum(1 for l in cesta if l["subcategoria_b"] in excluir)
+        check(f"nenhum par elegível com B na lista de exclusão ({len(excluir)} subcategorias)", n == 0, n, 0)
+        # 6c) sazonalidade (G56), refeita direto da silver: nenhum B elegível com a fração das semanas de maior venda acima
+        # do limite, nas 52 semanas até a foto atual
+        saz = v["sazonalidade"]
+        if saz["limite"] is not None:
+            ini_s = v["janela_fim"] - saz["semanas"] + 1
+            fracoes = dict(((d, s), fr) for d, s, fr in con.execute(f"""
+                WITH w AS (SELECT pr.department, pr.commodity_desc AS s, f.week_no, sum(f.sales_value) AS fat
+                           FROM f JOIN pr USING (product_id)
+                           WHERE f.is_merchandise AND f.week_no BETWEEN {ini_s} AND {v['janela_fim']} GROUP BY ALL),
+                r AS (SELECT *, row_number() OVER (PARTITION BY department, s ORDER BY fat DESC, week_no) AS pos FROM w)
+                SELECT department, s, (sum(fat) FILTER (WHERE pos <= {saz['top_semanas']}) / sum(fat))::DOUBLE
+                FROM r GROUP BY ALL""").fetchall())
+            bs = con.execute("SELECT DISTINCT department_b, subcategory_b FROM basket_gap_pairs WHERE eligible").fetchall()
+            sazonais = [b for b in bs if fracoes.get(b, 0) > saz["limite"]]
+            sazonais += [(l["departamento_b"], l["subcategoria_b"]) for l in cesta
+                         if fracoes.get((l["departamento_b"], l["subcategoria_b"]), 0) > saz["limite"]]
+            check(f"nenhum B elegível sazonal (fração das {saz['top_semanas']} semanas de maior venda > {saz['limite']})",
+                  not sazonais, sorted(set(sazonais)), [])
+            gold_saz = con.execute("""SELECT DISTINCT department_b, subcategory_b, season_share_b FROM basket_gap_pairs
+                                        WHERE season_share_b IS NOT NULL""").fetchall()
+            difere = [(d, s) for d, s, fr in gold_saz if abs(fr - fracoes.get((d, s), -1)) > 1e-9]
+            check("fração sazonal da gold = SQL próprio (todo B)", not difere, difere[:5], [])
+        # 7) intervalo do teste histórico, no 'todos': existe se e só se a diferença existe; então em ordem e com todas
+        # as repetições válidas (sem "demais" para comparar, a diferença e o intervalo ficam nulos)
+        repeticoes = int(v["bootstrap_repeticoes"])
+        for c, dif, baixo, alto, validas in con.execute("""
+                SELECT campaigns, hist_difference_pp, hist_ci95_low, hist_ci95_high, hist_bootstrap_valid
+                FROM basket_gap_capacity WHERE segment = 'todos' ORDER BY 1""").fetchall():
+            ok = (baixo is None and alto is None) if dif is None else                 (baixo is not None and alto is not None and baixo <= alto and validas == repeticoes)
+            check(f"intervalo de 95% coerente com a diferença ({repeticoes} repetições), N={c}", ok,
+                  [dif, baixo, alto, validas], repeticoes)
+        return checks
+
 
 def pausas_populacao_inteira(cfg: dict) -> tuple[int, dict[str, float]]:
     """O próprio SQL de crm_capacity com N = população inteira: a soma das probabilidades tem de dar o gabarito nos dois
@@ -459,7 +582,9 @@ def caminho_2(cfg: dict) -> tuple[list[tuple], list[dict], dict]:
               "populacao": {"n": populacao, "pausas": pausas, "gabarito": gabarito["valor"],
                             "ok": len(pausas) == 2 and all(round(v, gabarito["casas"]) == gabarito["valor"] for v in pausas.values())},
               "quadrante": [c.quadrante(p, expandir(json.loads((cfg["paths"]["export"] / f"departamentos_quadrante_{p}.json").read_text(encoding="utf-8"))))
-                            for p, (_, _, tem_ano) in c.periodos.items() if tem_ano]}
+                            for p, (_, _, tem_ano) in c.periodos.items() if tem_ano],
+              "vazamento": c.vazamento(*(expandir(json.loads((cfg["paths"]["export"] / f"{n}.json").read_text(encoding="utf-8")))
+                                         for n in NOVOS_V5))}
     c.con.close()
     return linhas, tempo, blocos
 
@@ -530,7 +655,11 @@ def conferir(cfg: dict) -> int:
         print(f"  {q['periodo']:<4} linhas: SQL próprio {q['proprio']:,}, exportado {q['exportado']:,}, iguais {q['iguais']:,}; "
               f"soma de share = 1 em todos os recortes: {'sim' if q['soma_share_ok'] else 'não'}  {'✅' if ok else '❌ ' + q['primeira']}")
 
-    falhas = (sum(len(r["sem_explicacao"]) for r in c1) + sum(1 for l in gabaritos if not l[4])
+    print("\nBloco v5, vazamento de cesta (A4, por outro caminho):")
+    for c in blocos["vazamento"]:
+        print(f"  {c['nome']}: {c['proprio']} | referência {c['exportado']}  {'✅' if c['ok'] else '❌'}")
+
+    falhas = (sum(len(r["sem_explicacao"]) for r in c1) + sum(1 for c in blocos["vazamento"] if not c["ok"]) + sum(1 for l in gabaritos if not l[4])
               + sum(1 for t in tempo if not t["iguais"] == t["proprio"] == t["exportado"])
               + len(errados) + (not pop["ok"])
               + sum(1 for q in blocos["quadrante"] if not (q["iguais"] == q["proprio"] == q["exportado"] == q["linhas_arquivo"] and q["soma_share_ok"])))

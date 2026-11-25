@@ -21,6 +21,7 @@ Lakehouse medalhão local sobre a base pública **Dunnhumby "The Complete Journe
 7. **Bronze sem tipos e sem limpeza:** conversões e regras são da silver.
 8. **Idempotência:** rodar de novo dá o mesmo resultado, sem duplicar.
 9. **A regra nasce do dado:** regras específicas da silver só depois do perfil da bronze.
+10. **Rodar só o que mudou (G57):** durante o desenvolvimento, `python -m src.pipeline --etapas ...` só com as etapas que mudaram (ex.: mudança na gold = `gold,export,reconcile`). A rodada completa, sem `--etapas`, só uma vez, antes de cada commit de entrega. A segunda rodada, depois do commit (manifest com o commit limpo), pode ser só `gold,export,reconcile` se a bronze e a silver não mudaram.
 
 ## Pastas
 - `data/raw/` — os 7 CSVs (fora do git) · `lake/` — bronze, silver, gold (fora do git)
@@ -44,6 +45,7 @@ python -m src.gold.export                         # gold -> JSONs do painel v4 e
 python -m src.gold.reconcile                      # confere a exportação com o gabarito congelado do painel v3 (data/gabarito/painel_v3, G44) e os gabaritos do config; sai com 1 em diferença sem explicação
 python scripts/espiar.py gold/models/churn_score contagem   # gold: features/<t>, models/<t>, metrics/<t>, _controle_gold
 python -m src.pipeline                            # tudo em ordem: bronze, silver, gold build, export, reconcile (um processo por etapa); para no 1º erro com código 1 e mostra tempo e status de cada etapa
+python -m src.pipeline --etapas gold,export,reconcile   # só essas etapas, sempre na ordem do pipeline (G57); para com código 1 se faltar no lake tabela de bronze/silver pulada
 python -m pytest -q                                # testes (CSVs mínimos em pasta temporária)
 jupyter nbconvert --to notebook --execute --inplace notebooks/explorando_lakehouse.ipynb   # roda o tour e salva com saídas
 ```

@@ -169,8 +169,45 @@ gold:
       concentracao: 0.80             # quantas subcategorias (e fabricantes) fazem 80% do faturamento
   crm:                          # bloco "Quem acionar" (G45)
     capacidades: [25, 50, 100, 150, 200, 300]   # N clientes que o CRM consegue acionar
+  vazamento:                    # bloco "Quem compra A e não leva B" (v5, G51-G54)
+    janela_fim: 101             # foto fixa: a janela termina aqui (tem de ser a última semana completa, a da rede)
+    janela_semanas: 26          # tem de ser igual a gold.janela.semanas (os pares vêm da rede de 26 s)
+    min_cestas_a: 3             # cliente "compra A" = pelo menos 3 cestas com A na janela
+    min_clientes_a: 100         # pares com menos compradores de A ficam fora
+    min_lift_clientes: 1.5      # adoção de B entre quem compra A >= 1,5 vez a adoção de B entre todos
+    campanhas: [3, 5, 10]       # N pares que o CRM consegue tratar
+    foto_historica: 85          # teste: escolhe pares e clientes com as 26 semanas até a 85
+    teste_fim: 101              # e mede a adoção de B nas semanas 86 até esta
+    exportar_top: 20            # vazamento_cesta.json: os elegíveis com rank até este, por segmento
+    bootstrap_repeticoes: 1000  # intervalo de 95% da diferença do teste histórico (bootstrap por cliente, G53)
+    bootstrap_semente: 42       # semente fixa: a gold sai idêntica entre rodadas
+    # G55: se B é de um grupo de condição, o par só é elegível quando A é do mesmo grupo (não comprar B indica não ter a
+    # condição, e não comprar em outro lugar). Nomes de subcategoria (commodity_desc) como na base; uma subcategoria
+    # pode estar em mais de um grupo. Lista aprovada pelo Caio em 25/11/2026.
+    grupos_condicao:
+      cachorro: [DOG FOODS, PET CARE SUPPLIES]
+      gato: [CAT FOOD, CAT LITTER, PET CARE SUPPLIES]
+      passaro: [BIRD SEED, PET CARE SUPPLIES]
+      bebe: [DIAPERS & DISPOSABLES, INFANT FORMULA, BABY FOODS, BABYFOOD, BABY HBC, INFANT CARE PRODUCTS]
+      tabaco: [CIGARETTES, CIGARS, TOBACCO OTHER]
+      alcool: [BEERS/ALES, DOMESTIC WINE, IMPORTED WINE, MISC WINE, LIQUOR]
+      higiene_feminina: [FEMININE HYGIENE]
+    # G55: nunca são B, nem dentro do próprio grupo (CRM responsável); podem continuar como A.
+    excluir_como_b:
+      - CIGARETTES            # tabaco
+      - CIGARS
+      - TOBACCO OTHER
+      - SMOKING CESSATIONS
+      - INFANT FORMULA        # promoção comercial restrita (ex.: NBCAL no Brasil)
+      - FAMILY PLANNING       # dados de saúde: ofertar com base neles é invasivo
+      - ADULT INCONTINENCE
+      - COLD AND FLU          # compra de condição (só quem fica doente) e dado de saúde
+    # G56: sazonal = fração do faturamento das `semanas` semanas até a foto que cai nas `top_semanas` de maior venda
+    # acima de `limite`; sazonal não entra como B, nas duas fotos (cada uma com os seus dados). Uniforme ~ 7,7%.
+    sazonalidade: {semanas: 52, top_semanas: 4, limite: 0.20}   # limite escolhido pelo Caio em 25/11/2026
+    max_pares_por_b: 1          # G56: diversidade nas N campanhas: no máximo 1 par por B (o seguinte toma o lugar)
   exportacao:                   # python -m src.gold.export (spec, seção 6)
-    versao_contrato: "5.1"
+    versao_contrato: "5.2"
     limite_bytes: 1572864       # 1,5 MB: o que o navegador baixa na abertura e em cada aba × período
   conferencia:                  # python -m src.gold.reconcile (spec, seção 8)
     # Caminho 2: gabaritos fixos, recalculados por SQL próprio direto da silver; comparados nas casas indicadas.
@@ -195,6 +232,8 @@ gold:
       - {nome: alertas, valor: 243, casas: 0}
       - {nome: pausas_esperadas, valor: 135.952, casas: 3}
       - {nome: dinheiro_em_risco_26s, valor: 41140.15, casas: 2}
+    # A4 da spec v5: o par refeito por SQL próprio direto da silver (compradores de A, sem B e mediana do gasto em B)
+    vazamento_par: {departamento_a: DELI, subcategoria_a: CHEESES, departamento_b: DELI, subcategoria_b: DELI MEATS}
     # Caminho 1: diferenças com o painel publicado que têm explicação registrada (documento de decisões). Uma diferença
     # fora desta lista faz o reconcile terminar com código 1.
     excecoes:

@@ -16,13 +16,14 @@
     "parametros_cesta",
     "parametros_rede",
     "parametros_laboratorio",
+    "parametros_vazamento",
     "bytes_abertura",
     "bytes_por_aba",
     "arquivos"
   ],
   "properties": {
     "versao_contrato": {
-      "const": "5.1"
+      "const": "5.2"
     },
     "gerado_em": {
       "type": "string",
@@ -180,6 +181,11 @@
     },
     "lakehouse_sujo": {
       "type": "boolean"
+    },
+    "pipeline_etapas": {
+      "type": ["array", "null"],
+      "items": {"enum": ["bronze", "silver", "gold", "export", "reconcile"]},
+      "description": "G57: etapas da rodada do pipeline que gerou a exportação, na ordem; nulo fora do pipeline. Opcional"
     },
     "silver_versoes": {
       "type": "object",
@@ -552,6 +558,152 @@
               "minLength": 1
             }
           }
+        }
+      }
+    },
+    "parametros_vazamento": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "contrato 5.2: regras do bloco 'Quem compra A e não leva B' (G51-G54), para o ⓘ e a Metodologia",
+      "required": [
+        "semana_ini",
+        "semana_fim",
+        "min_cestas_a",
+        "min_clientes_a",
+        "min_lift_clientes",
+        "campanhas",
+        "minimo_cestas_par",
+        "teste",
+        "bootstrap_repeticoes",
+        "grupos_condicao",
+        "excluir_como_b",
+        "sazonalidade",
+        "max_pares_por_b"
+      ],
+      "properties": {
+        "semana_ini": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "semana_fim": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_cestas_a": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_clientes_a": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_lift_clientes": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "campanhas": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "minimo_cestas_par": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "teste": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "foto",
+            "semana_ini",
+            "adocao_ini",
+            "adocao_fim",
+            "ajuste"
+          ],
+          "properties": {
+            "foto": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "semana_ini": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "adocao_ini": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "adocao_fim": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "ajuste": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "bootstrap_repeticoes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "grupos_condicao": {
+          "type": "object",
+          "description": "G55: grupo -> subcategorias de condição",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "excluir_como_b": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "G55: nunca são B"
+        },
+        "sazonalidade": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "semanas",
+            "top_semanas",
+            "limite"
+          ],
+          "description": "G56: sazonal = fração do faturamento das `semanas` até a foto nas `top_semanas` de maior venda acima de `limite`",
+          "properties": {
+            "semanas": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "top_semanas": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "limite": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "max_pares_por_b": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "description": "G56: diversidade nas campanhas"
         }
       }
     },

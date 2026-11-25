@@ -266,6 +266,8 @@ MODELOS = [("rfm", tabelas_rfm), ("churn", tabelas_churn), ("clv", tabelas_clv),
 #   auxiliar    -> tabela temporária auxiliar, não gravada
 #   por_periodo / por_periodo_departamento -> a consulta roda um período (e departamento) por vez e as partes se juntam
 #   layout      -> network_node ganha as posições x/y (src/gold/layout.py) e é gravada
+#   checagem    -> consulta que devolve um problema por linha; qualquer linha para a gold (nada é gravado)
+#   intervalo   -> basket_gap_capacity ganha o intervalo de 95% do teste histórico (bootstrap, em Python) e é gravada
 METRICAS = [
     ("_item", "auxiliar"), ("dim_period", "tabela"), ("period_comparable_store", "tabela"), ("customer_group", "tabela"),
     ("segment_subset", "tabela"),
@@ -277,11 +279,18 @@ METRICAS = [
     ("_basket_subcategory", "auxiliar"), ("basket_pair", "por_periodo_departamento"),
     ("network_node", "auxiliar"), ("_network_pair", "por_periodo"), ("network_node", "layout"),
     ("network_link", "tabela"), ("network_neighbor", "tabela"), ("network_characteristic", "tabela"),
+    # bloco "Quem compra A e não leva B" (v5, G51-G54): lê _item e _network_pair antes de saírem da memória
+    ("_gap_candidate", "auxiliar"), ("_gap_customer_sub", "auxiliar"), ("_gap_customer", "auxiliar"),
+    ("_gap_seasonal", "auxiliar"), ("_gap_directed", "auxiliar"), ("_gap_check", "checagem"), ("_gap_customer_pair", "auxiliar"), ("_gap_pair", "auxiliar"),
+    ("basket_gap_pairs", "tabela"), ("basket_gap_customers", "tabela"), ("_gap_hist_unit", "auxiliar"),
+    ("basket_gap_capacity", "intervalo"),
     ("crm_capacity", "tabela"), ("department_quadrant", "tabela"),   # blocos de decisão da Visão Geral (G45, G46)
 ]
 # Auxiliares que saem da memória depois do último passo que as usa (notebook com pouca RAM).
 LIBERAR = {"department_segment": ["_department_group"], "brand": ["_brand_cut"], "basket_pair": ["_basket_subcategory"],
-           "network_characteristic": ["_item", "_network_pair"]}
+           "_gap_directed": ["_item", "_network_pair", "_gap_candidate"],
+           "basket_gap_capacity": ["_gap_customer_sub", "_gap_customer", "_gap_directed", "_gap_customer_pair", "_gap_pair",
+                                   "_gap_hist_unit", "_gap_seasonal"]}
 # Tabelas dos modelos que as métricas leem (da gold gravada, para a etapa de métricas rodar sozinha).
 MODELOS_LIDOS = {"customer_segment": "models/customer_segment", "churn_score": "models/churn_score",
                  "churn_test_score": "models/churn_test_score", "churn_features": "features/churn_features"}
@@ -305,8 +314,41 @@ def configurar_metricas(con, cfg: dict) -> None:
                  "periodo_base": (base[0], "VARCHAR"), "periodo_segmento": (segmento[0], "VARCHAR")}
     for chave, valor in {**m["limites"], **m["cesta"]}.items():
         variaveis[chave] = (valor, "DOUBLE" if isinstance(valor, float) else "INTEGER")
+    v = cfg["gold"]["vazamento"]
+    configurar_vazamento(con, v)
+    for chave in ("janela_fim", "janela_semanas", "min_cestas_a", "min_clientes_a", "foto_historica", "exportar_top"):
+        variaveis[f"vaz_{chave}"] = (v[chave], "INTEGER")
+    variaveis["vaz_min_lift_clientes"] = (float(v["min_lift_clientes"]), "DOUBLE")
     for nome, (valor, tipo) in variaveis.items():
         con.execute(f"SET VARIABLE {nome} = ?::{tipo}", [valor])
+
+
+def configurar_vazamento(con, v: dict) -> None:
+    """Bloco de vazamento (v5): as fotos (a atual e a do teste histórico), as campanhas, os grupos de condição e a lista
+    de exclusão (G55) como tabelas na conexão; a sazonalidade e a diversidade (G56) como variáveis. A foto atual não
+    tem semanas de teste; a histórica mede a adoção da semana seguinte à foto até teste_fim. season_start = início das
+    semanas da sazonalidade, que terminam na foto (nada posterior a ela)."""
+    s, fim, foto, teste_fim = v["janela_semanas"], v["janela_fim"], v["foto_historica"], v["teste_fim"]
+    if not (foto < teste_fim <= fim):
+        raise ValueError("gold.vazamento: precisa de foto_historica < teste_fim <= janela_fim")
+    saz = v.get("sazonalidade") or {}
+    semanas_saz = int(saz.get("semanas", 52))
+    con.register("config_gap_photo", pa.table({
+        "photo": pa.array([fim, foto], pa.int32()), "week_start": pa.array([fim - s + 1, foto - s + 1], pa.int32()),
+        "week_end": pa.array([fim, foto], pa.int32()), "after_start": pa.array([None, foto + 1], pa.int32()),
+        "after_end": pa.array([None, teste_fim], pa.int32()),
+        "season_start": pa.array([fim - semanas_saz + 1, foto - semanas_saz + 1], pa.int32())}))
+    con.register("config_gap_exclude", pa.table({"subcategory": pa.array(list(v.get("excluir_como_b") or []), pa.string())}))
+    limite = saz.get("limite")
+    for nome, valor, tipo in (("vaz_sazonal_top", int(saz.get("top_semanas", 4)), "INTEGER"),
+                              ("vaz_sazonal_limite", None if limite is None else float(limite), "DOUBLE"),
+                              ("vaz_max_pares_por_b", v.get("max_pares_por_b"), "INTEGER")):
+        con.execute(f"SET VARIABLE {nome} = ?::{tipo}", [valor])
+    con.register("config_gap_campaign", pa.table({"campaigns": pa.array(v["campanhas"], pa.int32())}))
+    grupos = v.get("grupos_condicao") or {}
+    con.register("config_gap_condition", pa.table({
+        "condition_group": pa.array([g for g, subs in grupos.items() for _ in subs], pa.string()),
+        "subcategory": pa.array([s for subs in grupos.values() for s in subs], pa.string())}))
 
 
 def _sql_metrica(nome: str) -> str:
@@ -338,6 +380,64 @@ def posicionar_rede(con) -> None:
     con.unregister("_posicao")
 
 
+def diferenca_por_peso(unidades: pd.DataFrame, clientes: np.ndarray, pesos: np.ndarray) -> dict[int, np.ndarray]:
+    """Teste histórico do vazamento (G53) com cada cliente pesando `pesos[r, i]` vezes (r = repetição; i = posição do
+    cliente em `clientes`). Devolve, por número de campanhas, a diferença em pp (sinalizados − demais ajustada) de cada
+    repetição. Com todos os pesos 1, dá a hist_difference_pp de basket_gap_capacity (há teste): as mesmas contas, com
+    pesos. Tudo em inteiros até a divisão, então o resultado não depende da ordem das somas.
+    unidades: _gap_hist_unit (campaigns, household_key, activity_quartile, flagged, adopted)."""
+    posicao = pd.Series(np.arange(len(clientes)), index=clientes)
+    saida = {}
+    for n, u in unidades.groupby("campaigns", sort=True):
+        i = posicao.loc[u["household_key"].to_numpy()].to_numpy()
+
+        def soma(mascara):   # por repetição: soma dos pesos das unidades (cliente × par) da máscara
+            contagem = np.bincount(i[mascara], minlength=len(clientes)).astype(np.int64)
+            return pesos @ contagem
+
+        f, adot = u["flagged"].to_numpy(), u["adopted"].to_numpy()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            taxa_sinalizados = soma(f & adot) / soma(f)
+            ponderada, total = np.zeros(len(pesos)), np.zeros(len(pesos))
+            sem_comparacao = np.zeros(len(pesos), dtype=bool)
+            for q in sorted(u["activity_quartile"].unique()):
+                nq = u["activity_quartile"].to_numpy() == q
+                sinalizados_q, demais_q = soma(f & nq), soma(~f & nq)
+                taxa_q = soma(~f & adot & nq) / demais_q
+                sem_comparacao |= (sinalizados_q > 0) & (demais_q == 0)
+                ponderada += np.where(sinalizados_q > 0, sinalizados_q * np.nan_to_num(taxa_q), 0)
+                total += sinalizados_q
+            ajustada = np.where(sem_comparacao, np.nan, ponderada / total)
+        saida[int(n)] = 100 * (taxa_sinalizados - ajustada)
+    return saida
+
+
+def intervalo_vazamento(con, cfg: dict) -> None:
+    """hist_ci95_low/high de basket_gap_capacity ('todos'): bootstrap por cliente. Reamostra, com reposição, os clientes
+    com compra na janela da foto histórica (não as linhas cliente × par: o mesmo cliente aparece em vários pares);
+    percentis 2,5 e 97,5 da diferença. Semente fixa no config: a gold sai idêntica entre rodadas (G50)."""
+    v = cfg["gold"]["vazamento"]
+    unidades = con.execute("SELECT campaigns, household_key, activity_quartile, flagged, adopted FROM _gap_hist_unit").df()
+    clientes = np.array([k for (k,) in con.execute(
+        "SELECT household_key FROM _gap_customer WHERE photo = getvariable('vaz_foto_historica') AND segment = 'todos' "
+        "ORDER BY household_key").fetchall()], dtype=np.int64)
+    if unidades.empty or not len(clientes):
+        return
+    rng = np.random.default_rng(int(v["bootstrap_semente"]))
+    pesos = rng.multinomial(len(clientes), np.full(len(clientes), 1 / len(clientes)), size=int(v["bootstrap_repeticoes"]))
+    linhas = []
+    for n, d in diferenca_por_peso(unidades, clientes, pesos).items():
+        validas = d[np.isfinite(d)]
+        # sem nenhuma repetição válida (ex.: nenhum "demais" para comparar), o intervalo fica nulo, como a diferença
+        baixo, alto = (float(x) for x in np.percentile(validas, [2.5, 97.5])) if len(validas) else (None, None)
+        linhas.append({"campaigns": n, "low": baixo, "high": alto, "valid": len(validas)})
+    con.register("_intervalo", pa.Table.from_pylist(linhas, schema=pa.schema(
+        [("campaigns", pa.int32()), ("low", pa.float64()), ("high", pa.float64()), ("valid", pa.int32())])))
+    con.execute("""UPDATE basket_gap_capacity c SET hist_ci95_low = i.low, hist_ci95_high = i.high, hist_bootstrap_valid = i.valid
+                   FROM _intervalo i WHERE i.campaigns = c.campaigns AND c.segment = 'todos'""")
+    con.unregister("_intervalo")
+
+
 def construir_metricas(cfg: dict, registros: list[dict]) -> bool:
     """Roda METRICAS em ordem. Para na primeira falha: as tabelas já gravadas ficam, as seguintes na versão anterior."""
     etapa = "metricas"
@@ -353,6 +453,11 @@ def construir_metricas(cfg: dict, registros: list[dict]) -> bool:
                 if tipo == "view":
                     con.execute(f"CREATE OR REPLACE TEMP VIEW {nome} AS {_sql_metrica(nome)}")
                     continue
+                if tipo == "checagem":
+                    problemas = [p for (p,) in con.execute(_sql_metrica(nome)).fetchall()]
+                    if problemas:
+                        raise RuntimeError(f"{len(problemas)} problema(s): " + "; ".join(problemas[:10]))
+                    continue
                 if tipo == "layout":
                     posicionar_rede(con)
                 elif tipo == "por_periodo":
@@ -366,7 +471,9 @@ def construir_metricas(cfg: dict, registros: list[dict]) -> bool:
                     _acumular(con, nome, _sql_metrica(nome), [{"periodo": p, "departamento": d} for p, d in pares])
                 else:
                     con.execute(f"CREATE OR REPLACE TEMP TABLE {nome} AS {_sql_metrica(nome)}")
-                if tipo in ("tabela", "layout", "por_periodo_departamento"):
+                    if tipo == "intervalo":
+                        intervalo_vazamento(con, cfg)
+                if tipo in ("tabela", "layout", "por_periodo_departamento", "intervalo"):
                     linhas = gravar_duckdb(cfg, con, f"metrics/{nome}", nome)
                     registros.append({"tabela": f"metrics/{nome}", "etapa": etapa, "linhas": linhas,
                                       "segundos": time.time() - t0, "status": "sucesso"})

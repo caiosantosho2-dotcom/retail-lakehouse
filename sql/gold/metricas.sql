@@ -60,3 +60,25 @@ CREATE OR REPLACE MACRO quadrant_of(share_value, share_cut, growth_value, growth
 -- US$ abaixo (negativo) ou acima do crescimento do recorte = faturamento do ano anterior × (crescimento − corte).
 CREATE OR REPLACE MACRO gap_value(revenue_prior_year, growth_value, growth_cut) AS
     revenue_prior_year::DOUBLE * (growth_value - growth_cut);
+
+-- Bloco "Quem compra A e não leva B" (v5, G51-G54).
+-- Adoção = clientes que compraram a subcategoria ÷ clientes do grupo (compradores de A, ou com compra na janela).
+CREATE OR REPLACE MACRO adoption_rate(buyers, customers) AS buyers::DOUBLE / NULLIF(customers, 0);
+
+-- Lift no nível do cliente = adoção de B entre quem compra A ÷ adoção de B entre os clientes com compra na janela.
+CREATE OR REPLACE MACRO lift_customers(adoption_given_a, adoption_overall) AS adoption_given_a / NULLIF(adoption_overall, 0);
+
+-- Mediana com regra explícita: o valor do meio (n ímpar) ou a média dos dois do meio (n par). Recebe o menor e o maior
+-- dos valores nas posições (n + 1) // 2 e n // 2 + 1 (iguais se n é ímpar). Em DECIMAL: × 0.5 não arredonda.
+CREATE OR REPLACE MACRO median_middle(low_middle, high_middle) AS (low_middle + high_middle) * 0.5;
+CREATE OR REPLACE MACRO is_median_position(position, n) AS position IN ((n + 1) // 2, n // 2 + 1);
+
+-- Valor potencial = clientes sem B × gasto típico em B. É um TETO (G52): não é causal, sem custo nem margem.
+CREATE OR REPLACE MACRO potential_value(customers_without_b, typical_spend) AS customers_without_b * typical_spend;
+
+-- Padronização direta (G53): taxa do grupo de comparação em cada estrato, ponderada pela parte dos sinalizados no estrato.
+-- Recebe a soma de (sinalizados no estrato × taxa do estrato) e o total de sinalizados.
+CREATE OR REPLACE MACRO standardized_rate(weighted_sum, flagged_total) AS weighted_sum / NULLIF(flagged_total, 0);
+
+-- Diferença em pontos percentuais entre duas frações (0–1): 100 × (a − b). Teste histórico do vazamento (G53).
+CREATE OR REPLACE MACRO difference_pp(rate_a, rate_b) AS 100 * (rate_a - rate_b);

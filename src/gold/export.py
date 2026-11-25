@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -89,6 +90,11 @@ ARQUIVOS = [
             ("subconjunto",), chave=("subconjunto", "no", "outro")),
     Arquivo("rede_caracteristicos", "1 linha por subconjunto de segmentos × par mais característico", "produtos", True,
             chave=("subconjunto", "posicao")),
+    # contrato 5.2 (v5): bloco "Quem compra A e não leva B", aba Cestas & Marcas; não segue o período (foto fixa)
+    Arquivo("vazamento_cesta", "1 linha por segmento ('todos' ou um dos 4) × par dirigido A→B elegível (os 20 primeiros "
+            "por valor potencial, mais os que entram nas campanhas), 26 semanas até a foto fixa", "produtos", chave=("segmento", "rank")),
+    Arquivo("vazamento_campanhas", "1 linha por número de campanhas × segmento ('todos' ou um dos 4)", "produtos",
+            chave=("campanhas", "segmento")),
     Arquivo("lab_roc", "1 linha por classificador × ponto da curva ROC no conjunto de teste do RAG", "laboratorio",
             dimensoes=("classificador",), chave=("classificador", "ponto")),
     Arquivo("lab_modelo", "1 linha por classificador (modelo de risco e regra simples) no conjunto de teste", "laboratorio",
@@ -177,7 +183,7 @@ def conectar(cfg: dict):
     grupos = m["segmentos"] + [m["sem_segmento"]]
     con.register("group_order", pa.table({"segment": grupos, "position": pa.array(range(1, len(grupos) + 1), pa.int32())}))
     for nome, tipo in build.METRICAS:
-        if tipo in ("tabela", "por_periodo_departamento", "layout"):
+        if tipo in ("tabela", "por_periodo_departamento", "layout", "intervalo"):
             registrar_delta(con, nome, caminho_tabela(cfg, "gold", f"metrics/{nome}"))
     for nome in MODELOS:
         registrar_delta(con, nome, caminho_tabela(cfg, "gold", f"models/{nome}"))
@@ -326,6 +332,24 @@ def parametros_laboratorio(s: dict) -> dict:
     }
 
 
+def parametros_vazamento(cfg: dict) -> dict:
+    """Contrato 5.2: as regras do bloco de vazamento para o ⓘ e a Metodologia do painel (o painel não as recalcula)."""
+    v = cfg["gold"]["vazamento"]
+    return {"semana_ini": v["janela_fim"] - v["janela_semanas"] + 1, "semana_fim": v["janela_fim"],
+            "min_cestas_a": v["min_cestas_a"], "min_clientes_a": v["min_clientes_a"],
+            "min_lift_clientes": float(v["min_lift_clientes"]), "campanhas": list(v["campanhas"]),
+            "minimo_cestas_par": cfg["gold"]["metricas"]["limites"]["par_cestas"],
+            "bootstrap_repeticoes": int(v["bootstrap_repeticoes"]),
+            "grupos_condicao": {g: list(s) for g, s in (v.get("grupos_condicao") or {}).items()},
+            "excluir_como_b": list(v.get("excluir_como_b") or []),
+            "sazonalidade": {"semanas": int(v["sazonalidade"]["semanas"]), "top_semanas": int(v["sazonalidade"]["top_semanas"]),
+                             "limite": None if v["sazonalidade"]["limite"] is None else float(v["sazonalidade"]["limite"])},
+            "max_pares_por_b": v.get("max_pares_por_b"),
+            "teste": {"foto": v["foto_historica"], "semana_ini": v["foto_historica"] - v["janela_semanas"] + 1,
+                      "adocao_ini": v["foto_historica"] + 1, "adocao_fim": v["teste_fim"],
+                      "ajuste": "padronização direta pelos quartis de cestas na janela da foto"}}
+
+
 def montar_manifest(con, cfg: dict, pasta: Path, arquivos: list[tuple[Arquivo, str, str | None]], versoes: dict) -> dict:
     fuso = ZoneInfo(cfg["bronze"]["fuso"])
     m = cfg["gold"]["metricas"]
@@ -360,6 +384,8 @@ def montar_manifest(con, cfg: dict, pasta: Path, arquivos: list[tuple[Arquivo, s
         "janelas": janelas,
         "lakehouse_commit": git("rev-parse", "HEAD"),
         "lakehouse_sujo": bool(git("status", "--porcelain")),
+        # G57: as etapas da rodada do `python -m src.pipeline` que gerou esta exportação; nulo se rodou fora do pipeline
+        "pipeline_etapas": os.environ["PIPELINE_ETAPAS"].split(",") if os.environ.get("PIPELINE_ETAPAS") else None,
         "silver_versoes": versoes,
         "modelo": {
             "limiar_alerta": ch["limiar"], "corte_medio": round(ch["limiar"] / 2, 4),
@@ -378,6 +404,7 @@ def montar_manifest(con, cfg: dict, pasta: Path, arquivos: list[tuple[Arquivo, s
                             "posicoes": "layout.posicoes_em_dois_niveis(compacto=True): departamentos como grupos, "
                                         "o maior no centro, Jaccard das cestas"},
         "parametros_laboratorio": parametros_laboratorio(s),
+        "parametros_vazamento": parametros_vazamento(cfg),
         # o que o navegador baixa ao abrir o painel (o manifest fica fora: é lido antes de tudo) e em cada aba × período
         "bytes_abertura": sum(i["bytes"] for i in lista if i["carga"] == "abertura"),
         "bytes_por_aba": {aba: {p: sum(i["bytes"] for i in lista if i["carga"] == aba and i.get("periodo") in (None, p))
@@ -446,7 +473,7 @@ def validar(pasta: Path, cfg: dict) -> list[str]:
 def exportar(cfg: dict) -> int:
     """Grava todos os JSONs numa pasta temporária, valida e só então troca a pasta de saída. 0 = sucesso, 1 = erro."""
     destino: Path = cfg["paths"]["export"]
-    faltando = [f"metrics/{n}" for n, t in build.METRICAS if t in ("tabela", "por_periodo_departamento", "layout")
+    faltando = [f"metrics/{n}" for n, t in build.METRICAS if t in ("tabela", "por_periodo_departamento", "layout", "intervalo")
                 and not eh_delta(caminho_tabela(cfg, "gold", f"metrics/{n}"))]
     faltando += [f"models/{n}" for n in MODELOS if not eh_delta(caminho_tabela(cfg, "gold", f"models/{n}"))]
     if faltando:
