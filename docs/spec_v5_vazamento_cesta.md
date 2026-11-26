@@ -159,22 +159,33 @@ versão.
 - Etiqueta: "últimas 26 semanas da base" (o bloco não segue o período)
   e "todos os clientes" (o bloco não segue o filtro de segmento).
 - Controle segmentado "Campanhas": 3, 5 e 10, com 5 como padrão.
-- 3 números: pares escolhidos, clientes únicos e "Até US$ X" (valor
-  potencial).
-- Tabela com os 10 primeiros pares do segmento:
+- 2 números: clientes únicos e "Até US$ X" (valor potencial), um em
+  cada linha, cada valor inteiro numa linha só (sem quebra no meio).
+  (Correção de 26/11/2026, decisão do Caio: "Pares escolhidos" saiu, porque
+  é só o número de campanhas, já mostrado no controle.)
+- A tabela dos pares fica ao lado dos números no desktop e abaixo deles no
+  celular, com o valor de cada par: é ela que mostra quais pares têm o
+  potencial dos números.
+- Tabela com as 10 primeiras linhas pela ordem das campanhas (`ordem_campanha` de 1 a 10, segmento "todos"; G56: no máximo
+  1 par por B), não pelo rank. Assim as N campanhas escolhidas são sempre as N primeiras linhas, e os 3 números fecham com
+  elas (com 10 campanhas, a 8ª, a 9ª e a 10ª são os ranks 23, 24 e 28). Colunas:
   "Se compra", "Não leva", "Clientes sem B", "Levam B" (ex.: "62% dos
   compradores de A vs. 30% de todos") e "Valor potencial" (ex.: "até
   US$ 12,4 mil"). As N linhas escolhidas ficam destacadas.
-- Teste histórico, em uma frase. Y é a adoção ajustada
-  (hist_adocao_demais_ajustada):
-  - se o intervalo de 95% não inclui zero: "No teste com dados antigos,
-    X% dos clientes sinalizados passaram a comprar B, contra Y% de
-    clientes parecidos.";
-  - se inclui zero: "No teste com dados antigos, X% dos clientes
-    sinalizados passaram a comprar B, contra Y% de clientes parecidos; a
-    diferença é pequena demais para afirmar que o sinal é real.";
-  - o intervalo em si fica no ⓘ, que também explica "comparado com
-    clientes de atividade parecida".
+- Teste histórico em comparação compacta (correção de 26/11/2026, decisão
+  do Caio; substitui a frase "No teste com dados antigos, ...", que era
+  frase gerada a partir de números e usava jargão):
+  - rótulo: "Passaram a comprar B depois";
+  - duas linhas: "Clientes da lista" X% e "Clientes parecidos" Y%, com X em
+    destaque (barra curta e número em peso 700). X é
+    hist_adocao_sinalizados; Y é a adoção ajustada
+    (hist_adocao_demais_ajustada);
+  - se o intervalo de 95% inclui o zero, a etiqueta curta "diferença não
+    confirmada"; se não inclui, nenhuma etiqueta;
+  - o método (quando foi o teste, atividade parecida, intervalo em pontos
+    percentuais) fica só no ⓘ.
+- Cada card da aba desenha isolado: um erro num card mostra uma mensagem
+  curta no próprio card e o erro no console, e não apaga os outros.
 - ⓘ: por que o bloco é sempre de todos os clientes (nos Fiéis, quase
   todos já compram de tudo, e nenhum par chega a ser 1,5 vez mais comum
   entre quem compra A; em Esporádicos e Em pausa, nenhum par chega a 100
