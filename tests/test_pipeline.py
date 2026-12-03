@@ -2,18 +2,29 @@
 cada etapa já tem os seus testes, e o pipeline completo sobre os dados reais está em docs/validacao/fase3c_gold.md."""
 from __future__ import annotations
 
+import json
 import sys
+from datetime import datetime, timedelta, timezone
 
+import pyarrow as pa
 import pytest
 import yaml
+from deltalake import DeltaTable, write_deltalake
 
-from src import pipeline
+from src import pipeline, registro_rodadas
+from src.comum import carregar_config
 
 
 def simular(monkeypatch, codigos: dict[str, int]) -> list[list[str]]:
+    """Simula os processos das etapas. As chamadas ao registro de rodadas (G60) vão para `simular.registros`, como o
+    JSON de cada etapa; o código delas vem de `codigos[pipeline.REGISTRO]` (padrão 0)."""
     chamadas = []
+    registros = []
 
     def falso(comando, cwd, env=None):
+        if comando[2] == pipeline.REGISTRO:
+            registros.append(json.loads(comando[comando.index("--registro") + 1]))
+            return type("R", (), {"returncode": codigos.get(pipeline.REGISTRO, 0)})()
         chamadas.append(comando)
         falso.ambientes.append((env or {}).get(pipeline.VARIAVEL))
         return type("R", (), {"returncode": codigos.get(comando[2], 0)})()
@@ -21,6 +32,7 @@ def simular(monkeypatch, codigos: dict[str, int]) -> list[list[str]]:
     falso.ambientes = []
     monkeypatch.setattr(pipeline.subprocess, "run", falso)
     simular.ambientes = falso.ambientes
+    simular.registros = registros
     return chamadas
 
 
@@ -112,3 +124,104 @@ def test_so_a_bronze_nao_confere_nada(monkeypatch, tmp_path):
     chamadas = simular(monkeypatch, {})
     assert pipeline.main(["--config", config, "--etapas", "bronze"]) == 0
     assert [c[2] for c in chamadas] == ["src.bronze.ingest"]
+
+
+# ---------------------------------------------------------------- registro de rodadas (G60)
+
+def test_registra_cada_etapa_que_rodou_inclusive_a_que_falhou(monkeypatch):
+    simular(monkeypatch, {"src.gold.build": 3})
+    assert pipeline.main([]) == 1
+    regs = simular.registros
+    assert [(r["etapa"], r["status"], r["codigo_saida"]) for r in regs] == [
+        ("bronze", "sucesso", 0), ("silver", "sucesso", 0), ("gold", "erro", 3)]   # export e reconcile não rodaram
+    assert len({r["rodada_id"] for r in regs}) == 1
+    assert all(r["etapas_rodada"] == "bronze,silver,gold,export,reconcile" for r in regs)
+    assert all(datetime.fromisoformat(r["inicio"]) <= datetime.fromisoformat(r["fim"]) for r in regs)
+
+
+def test_etapas_puladas_nao_ganham_linha(monkeypatch, tmp_path):
+    config = lake_com(tmp_path)
+    simular(monkeypatch, {})
+    assert pipeline.main(["--config", config, "--etapas", "gold,reconcile"]) == 0
+    assert [r["etapa"] for r in simular.registros] == ["gold", "reconcile"]
+    assert {r["etapas_rodada"] for r in simular.registros} == {"gold,reconcile"}
+
+
+def test_falha_no_registro_para_o_pipeline(monkeypatch, capsys):
+    chamadas = simular(monkeypatch, {pipeline.REGISTRO: 1})
+    assert pipeline.main([]) == 1
+    assert [c[2] for c in chamadas] == ["src.bronze.ingest"]
+    saida = capsys.readouterr().out
+    assert "erro no registro da rodada (etapa: sucesso)" in saida and saida.count("não rodou") == 4
+
+
+def config_registro(tmp_path) -> dict:
+    caminho = tmp_path / "config.yaml"
+    caminho.write_text(yaml.safe_dump({"paths": {"lake": "lake", "export": "export"},
+                                       "bronze": {"fuso": "America/Sao_Paulo"}}), encoding="utf-8")
+    return carregar_config(caminho)
+
+
+def registro(etapa: str, inicio: datetime, segundos: float = 2.5, status: str = "sucesso") -> dict:
+    return {"rodada_id": "r1", "etapas_rodada": "bronze,silver,gold,export,reconcile", "etapa": etapa,
+            "inicio": inicio.isoformat(), "fim": (inicio + timedelta(seconds=segundos)).isoformat(),
+            "status": status, "codigo_saida": 0 if status == "sucesso" else 1}
+
+
+def test_registro_grava_a_linha_com_duracao_e_commit(tmp_path):
+    cfg = config_registro(tmp_path)
+    inicio = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+    registro_rodadas.registrar(cfg, registro("reconcile", inicio, 12.25))
+    registro_rodadas.registrar(cfg, registro("reconcile", inicio, 1.0, status="erro"))   # append, sem sobrescrever
+    t = DeltaTable(str(tmp_path / "lake" / "_controle" / "pipeline_runs")).to_pyarrow_table()
+    assert t.column_names == registro_rodadas.esquema("America/Sao_Paulo").names
+    linhas = sorted(t.to_pylist(), key=lambda l: l["status"], reverse=True)   # o Delta não garante a ordem (G20)
+    assert [(l["status"], l["duracao_s"], l["linhas_gravadas"]) for l in linhas] == [
+        ("sucesso", 12.25, None), ("erro", 1.0, None)]
+    assert linhas[0]["inicio"] == inicio      # o mesmo instante (o Delta guarda o timestamp em UTC)
+    hash_commit, sujo = registro_rodadas.commit()
+    assert linhas[0]["commit"] == hash_commit and len(hash_commit) == 40 and linhas[0]["commit_sujo"] == sujo
+
+
+def test_linhas_gravadas_contam_so_a_rodada_e_o_sucesso(tmp_path):
+    cfg = config_registro(tmp_path)
+    fuso = "America/Sao_Paulo"
+    inicio = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+    antes, depois = inicio - timedelta(hours=1), inicio + timedelta(seconds=5)
+    esquema = pa.schema([("carregado_em", pa.timestamp("us", tz=fuso)), ("linhas_gravadas", pa.int64()),
+                         ("status", pa.string())])
+    write_deltalake(str(tmp_path / "lake" / "bronze" / "_controle_cargas"), pa.Table.from_pylist([
+        {"carregado_em": antes, "linhas_gravadas": 1000, "status": "sucesso"},     # rodada anterior
+        {"carregado_em": depois, "linhas_gravadas": 30, "status": "sucesso"},
+        {"carregado_em": depois, "linhas_gravadas": 12, "status": "sucesso"},
+        {"carregado_em": depois, "linhas_gravadas": 0, "status": "erro"},
+    ], schema=esquema))
+    # a etapa falhou (uma tabela com erro), mas as que deram certo gravaram e contam
+    assert registro_rodadas.registrar(cfg, registro("bronze", inicio, status="erro"))["linhas_gravadas"] == 42
+    # etapa com controle ainda inexistente gravou 0 linhas
+    assert registro_rodadas.linhas_gravadas(cfg, "silver", inicio, "erro") == 0
+
+
+def test_linhas_da_exportacao_vem_do_manifest_desta_rodada(tmp_path):
+    cfg = config_registro(tmp_path)
+    inicio = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+    pasta = tmp_path / "export"
+    pasta.mkdir()
+    def manifest(gerado_em):
+        (pasta / "manifest.json").write_text(json.dumps({"gerado_em": gerado_em.isoformat(timespec="seconds"),
+            "arquivos": [{"nome": "a.json", "linhas": 7}, {"nome": "b.json", "linhas": 5}]}), encoding="utf-8")
+    manifest(inicio + timedelta(seconds=30))
+    assert registro_rodadas.linhas_gravadas(cfg, "export", inicio, "sucesso") == 12
+    assert registro_rodadas.linhas_gravadas(cfg, "export", inicio, "erro") is None          # pasta antiga mantida
+    manifest(inicio - timedelta(days=1))
+    assert registro_rodadas.linhas_gravadas(cfg, "export", inicio, "sucesso") is None       # manifest antigo
+
+
+def test_registro_pela_linha_de_comando_e_erro_vira_codigo_1(tmp_path, capsys):
+    caminho = tmp_path / "config.yaml"
+    config_registro(tmp_path)
+    inicio = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+    assert registro_rodadas.main(["--config", str(caminho), "--registro", json.dumps(registro("gold", inicio))]) == 0
+    assert DeltaTable(str(tmp_path / "lake" / "_controle" / "pipeline_runs")).to_pyarrow_table().num_rows == 1
+    assert registro_rodadas.main(["--config", str(caminho), "--registro", "{}"]) == 1
+    assert "Falha ao gravar o registro da rodada" in capsys.readouterr().out

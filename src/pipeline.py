@@ -8,14 +8,21 @@ com código 1; no fim mostra o tempo e o status de cada etapa. Este processo só
 roda tudo. Ao pular bronze ou silver antes de uma etapa que lê delas, as tabelas Delta da etapa pulada têm de existir
 no lake; se faltar alguma, nada roda e o código é 1. As etapas desta rodada vão para os processos filhos na variável
 de ambiente PIPELINE_ETAPAS, e a exportação as registra no manifest (`pipeline_etapas`).
+
+Ao fim de cada etapa que rodou, com sucesso ou erro, uma linha vai para `lake/_controle/pipeline_runs` (G60): início,
+fim, duração, status, linhas gravadas e commit. Quem grava é `src.registro_rodadas`, num processo próprio, para este
+continuar leve. Se o registro falhar, o pipeline para como numa etapa com erro.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -31,6 +38,7 @@ ETAPAS = [
 ]
 CHAVES = [c for c, _, _ in ETAPAS]
 VARIAVEL = "PIPELINE_ETAPAS"
+REGISTRO = "src.registro_rodadas"
 
 
 def escolher(texto: str | None) -> list[str]:
@@ -59,6 +67,14 @@ def tabelas_faltando(config: str | None, etapas: list[str]) -> list[str]:
     return [t for c in puladas for t in tabelas[c] if not (lake / t / "_delta_log").is_dir()]
 
 
+def registrar(config: str | None, registro: dict) -> bool:
+    """Grava a linha da etapa em lake/_controle/pipeline_runs, num processo próprio. Devolve se deu certo."""
+    comando = [sys.executable, "-m", REGISTRO, "--registro", json.dumps(registro, ensure_ascii=False)]
+    if config:
+        comando += ["--config", str(Path(config).resolve())]
+    return subprocess.run(comando, cwd=RAIZ).returncode == 0
+
+
 def executar(config: str | None = None, etapas: list[str] | None = None) -> int:
     etapas = etapas or list(CHAVES)
     faltando = tabelas_faltando(config, etapas)
@@ -70,6 +86,7 @@ def executar(config: str | None = None, etapas: list[str] | None = None) -> int:
     ambiente = {**os.environ, VARIAVEL: ",".join(etapas)}
     resultados: list[tuple[str, float | None, str]] = []
     erro = False
+    rodada_id = uuid.uuid4().hex
     for chave, nome, modulo in ETAPAS:
         if chave not in etapas:
             resultados.append((nome, None, "pulada"))
@@ -81,11 +98,20 @@ def executar(config: str | None = None, etapas: list[str] | None = None) -> int:
         if config:
             comando += ["--config", str(Path(config).resolve())]
         print(f"\n=== pipeline: {nome} ({' '.join(comando[1:])}) ===", flush=True)
+        inicio = datetime.now(timezone.utc)
         t0 = time.time()
         codigo = subprocess.run(comando, cwd=RAIZ, env=ambiente).returncode
         segundos = time.time() - t0
+        fim = datetime.now(timezone.utc)
         erro = codigo != 0
-        resultados.append((nome, segundos, "sucesso" if not erro else f"erro (código {codigo})"))
+        status = "sucesso" if not erro else f"erro (código {codigo})"
+        registro = {"rodada_id": rodada_id, "etapas_rodada": ",".join(etapas), "etapa": chave,
+                    "inicio": inicio.isoformat(), "fim": fim.isoformat(),
+                    "status": "erro" if erro else "sucesso", "codigo_saida": codigo}
+        if not registrar(config, registro):
+            erro = True
+            status = f"erro no registro da rodada (etapa: {status})"
+        resultados.append((nome, segundos, status))
 
     print(f"\nResumo do pipeline (etapas: {', '.join(etapas)})")
     for nome, segundos, status in resultados:

@@ -44,6 +44,7 @@ python -m src.gold.build --etapa metricas         # só as métricas, neste proc
 python -m src.gold.export                         # gold -> JSONs do painel v4 em export/painel_v4/ (validados em contracts/); sai com 1 e mantém a pasta antiga se algo falhar
 python -m src.gold.reconcile                      # confere a exportação com o gabarito congelado do painel v3 (data/gabarito/painel_v3, G44) e os gabaritos do config; sai com 1 em diferença sem explicação
 python scripts/espiar.py gold/models/churn_score contagem   # gold: features/<t>, models/<t>, metrics/<t>, _controle_gold
+python scripts/espiar.py _controle/pipeline_runs   # uma linha por etapa de cada rodada do pipeline (G60)
 python -m src.pipeline                            # tudo em ordem: bronze, silver, gold build, export, reconcile (um processo por etapa); para no 1º erro com código 1 e mostra tempo e status de cada etapa
 python -m src.pipeline --etapas gold,export,reconcile   # só essas etapas, sempre na ordem do pipeline (G57); para com código 1 se faltar no lake tabela de bronze/silver pulada
 python -m pytest -q                                # testes (CSVs mínimos em pasta temporária)

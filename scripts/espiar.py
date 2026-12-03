@@ -8,6 +8,7 @@ Exemplos:
   python scripts/espiar.py bronze/product topo 10
   python scripts/espiar.py bronze/transaction_data resumo
   python scripts/espiar.py bronze/_controle_cargas
+  python scripts/espiar.py _controle/pipeline_runs
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ from deltalake import DeltaTable  # noqa: E402
 
 from src.comum import caminho_tabela, carregar_config, conectar_duckdb, eh_delta, ler_delta  # noqa: E402
 
-CAMADAS = ("bronze", "silver", "gold")
+CAMADAS = ("bronze", "silver", "gold", "_controle")   # _controle: registro de rodadas do pipeline (G60)
 MODOS = ("topo", "amostra", "colunas", "resumo", "contagem", "cargas", "versoes")
 CONTROLE = "_controle_cargas"
 
@@ -122,8 +123,9 @@ def espiar(cfg: dict, alvo: str, modo: str, n: int, carga: str | None, versao: i
 
     if modo == "topo":
         # Tabelas de controle: execução mais recente primeiro.
-        coluna_tempo = next((c for c in ("carregado_em", "processado_em") if c in rel.columns), None)
-        ordem = f" ORDER BY {coluna_tempo} DESC" if tabela.startswith("_controle") and coluna_tempo else ""
+        coluna_tempo = next((c for c in ("carregado_em", "processado_em", "inicio") if c in rel.columns), None)
+        controle = tabela.startswith("_controle") or camada == "_controle"
+        ordem = f" ORDER BY {coluna_tempo} DESC" if controle and coluna_tempo else ""
         return descricao, con.sql(f"SELECT * FROM t{ordem} LIMIT {n}")
     if modo == "amostra":
         return descricao, con.sql(f"SELECT * FROM t USING SAMPLE reservoir({n} ROWS)")

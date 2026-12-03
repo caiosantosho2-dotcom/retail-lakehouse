@@ -2,6 +2,131 @@
 
 > Registro das decisões do Caio, camada por camada, com o porquê. Formato de **ADR** (Architecture Decision Record): cada decisão diz o que foi decidido, o motivo e o que fica em aberto. Mudou uma decisão? Não apague: marque como "substituída" e escreva a nova.
 
+## Índice das decisões
+
+> Uma linha por decisão, na ordem do documento. "Substituída" = outra decisão mudou esta, no todo ou em parte; o texto original continua lá embaixo, marcado.
+
+| Código | Título | Em uma linha |
+|---|---|---|
+| L1 | Delta Lake em todas as camadas | Bronze, silver e gold em Delta: transações, versões e esquema garantido. *Leitura substituída em parte pela B14.* |
+| R1 | Relação com o projeto de RAG | O RAG não muda; daqui se reaproveitam dados brutos, regras, código estatístico e gabaritos. Emendada pela G9; atualizada pela G43. |
+| — | Painel v4: escopo da gold | Sai a aba Clientes & Lojas e "O que puxou a variação"; o faturamento semanal mostra só o período. |
+| B1 | Carga completa | A base entra inteira, de uma vez; carga incremental fica para depois. |
+| B2 | Motor: DuckDB | A bronze lê os CSVs com DuckDB, não pandas, para não carregar tudo na RAM. *Substituída em parte pela L1.* |
+| B3 | Fluxo da bronze | Confere arquivo e colunas, lê como texto, grava em Delta, confere a contagem e registra no controle. |
+| B4 | Rastreabilidade | Cada linha leva `_arquivo_origem` e `_data_carga`. |
+| B5 | Tabela de controle das cargas | Uma linha por arquivo carregado, com contagens e status. *Substituída em parte pela B13.* |
+| B6 | Tudo como texto na bronze | Nenhuma conversão de tipo; tipos e limpeza são da silver. |
+| B7 | Idempotência | Rodar duas vezes dá o mesmo resultado, sem duplicar. |
+| B8 | Vários arquivos, uma lógica | Uma função carrega todos os arquivos a partir da lista do config. |
+| B9 | 7 de 8 arquivos | Entram 7 CSVs; o `causal_data` fica fora. |
+| B10 | Histórico de cargas | Cada carga é uma partição; nada anterior é sobrescrito. *Substituída em parte pela L1.* |
+| B11 | Quando algo dá errado | Arquivo com erro é registrado, os outros seguem, e o comando termina com erro. |
+| B12 | Data da carga no fuso local | `_data_carga` é a data de São Paulo, nunca a de UTC. |
+| B13 | Controle de cargas em Delta | O controle virou tabela Delta com append, uma linha por tabela por execução. |
+| B14 | Leitura Delta sem a extensão `delta` | `DeltaTable(...).to_pyarrow_dataset()` entregue ao DuckDB (`ler_delta`). |
+| B15 | Arquivo só com cabeçalho é erro | 0 linhas de dado = status `erro`. |
+| B16 | Desfazer quando a contagem não bate | `restore` da versão anterior, ou `delete` da partição se a tabela é nova. |
+| B17 | `--data-carga` | A ingestão grava numa data escolhida, para reprocessar. |
+| B18 | Cabeçalho na mesma ordem | Colunas iguais em outra ordem também é erro. |
+| F1 | `scripts/espiar.py` | Inspeção de qualquer tabela pelo terminal, sem carregar tudo na RAM. |
+| F2 | Notebook de tour | Notebook que percorre as camadas com verificações ✅/❌. |
+| F3 | Tabela Delta se lê como tabela | Nunca pelos `.parquet` da pasta: versões antigas contariam em dobro. |
+| S0 | Conhecer a base antes das regras | Perfil da bronze antes de fixar qualquer regra de limpeza. |
+| S1 | Nomes | snake_case, minúsculo, inglês, o mais próximo do original. |
+| S2 | Star schema na silver | `clean` (uma tabela por arquivo) e `context` (star schema por assunto). |
+| S3 | Nada é apagado em silêncio | Rejeitados vão para `_rejected` com o motivo; acima de 1% para o pipeline. *Regras propostas substituídas pela S9.* |
+| S4 | Tipos | Conversão de tipos na silver. *Substituída em parte pela A2.* |
+| S5 | Gabarito | A silver reproduz os totais limpos do projeto anterior. |
+| S6 | Relatório de limpeza e conferência | Resumo dos rejeitados e conferência por SQL próprio a partir da bronze. |
+| P1 | Lista de tabelas | Tabelas da S2. *Substituída em parte pela S7.* |
+| P2 | Órfãos | Membro "desconhecido" (-1) em vez de rejeitar a venda. |
+| P3 | Demografia | Colunas na `dim_household`, nulas para quem não tem, mais `has_demographics`. |
+| P4 | `dim_date` | Data-base 2016-01-01 e `day_of_cycle` sem nome de dia. |
+| P5 | Tipos | `bigint` para IDs, inteiros para quantidade e hora. *Substituída em parte pela A2.* |
+| P6 | Limite de rejeição | 1% por tabela para o pipeline parar. |
+| P7 | Formato da silver | ~~Parquet simples~~. *Substituída pela L1.* |
+| P8 | Como a silver roda | Reconstrução completa a cada execução, a partir da carga mais recente. |
+| S7 | Marketing | ~~Na silver~~: campanhas e cupons ficam só na bronze. *Opção A substituída (efeito da R1).* |
+| S8 | Regras globais + específicas | Tabela nova na silver = declarar no config, escrever a consulta e rodar. |
+| A1 | "Não mercadoria" não é dado sujo | Fica na silver com `is_merchandise`; a gold é quem exclui. |
+| A2 | Dinheiro com 4 casas | `decimal(18,4)`, como no RAG; corrige a P5. |
+| A3 | Regras com número | `quantity = 0` rejeitado; estornos positivos mantidos e marcados. |
+| S9 | Regras a partir do perfil da bronze | As regras da silver (S9.1 a S9.11), com as contagens que têm de fechar. |
+| S10 | Chave repetida na `clean` | Todas as linhas da chave repetida vão para `_rejected`. |
+| S11 | Nulos nas regras | Condição que dá nulo não rejeita; marcação nula fica nula. |
+| S12 | Membro desconhecido (-1) | Valores do -1 em cada dimensão. |
+| S13 | Falha na silver | `clean` com erro impede a `context`; a versão anterior continua no lake. |
+| S14 | Parâmetros como variáveis SQL | Config → `SET VARIABLE` → `getvariable(...)`. |
+| S15 | Delta como views | `registrar_delta` registra o dataset na conexão. |
+| S16 | `schema_mode="overwrite"` | Mudança de colunas gera versão nova em vez de erro. |
+| S17 | `trans_time` | Vira `trans_hour` e `trans_minute`, com faixa válida. |
+| S18 | `dim_date` dos dias com venda | Os 711 dias vêm da `fact_sales`. |
+| S19 | Barra de progresso desligada | Em toda conexão do DuckDB. |
+| S20 | Limite de órfãos | O -1 absorve órfãos até 1% da `fact_sales`; acima disso, erro. |
+| G1 | Base inteira = semanas 1–101 | A última semana completa; o 29,39 do RAG é das semanas 1–102. |
+| G2 | Faturamento ao longo do tempo | Diário em 4 s, semanal no resto; lojas comparáveis do próprio período. |
+| G3 | Gráfico semanal de Categorias | Mesma tabela e mesmo grão da Visão Geral. |
+| G4 | Dinheiro em risco | Faturamento de 26 s de quem tem probabilidade de pausa ≥ 0,17; uma definição só. |
+| G5 | Escopo dos modelos | RFM, CLV, risco de pausa, teste de desconto, curva ROC e textos "e daí?". |
+| G6 | Igualdade com o RAG | Mesmas versões das bibliotecas; igualdade, não tolerância. |
+| G7 | Segmento fixo | RFM das 26 semanas vale para todo o histórico; "Sem segmento" é um grupo. |
+| G8 | Formato da gold | Delta no grão dos cubos; exportação separada para JSON com contrato. |
+| G9 | Emenda à R1: `layout.py` | O `layout.py` do painel pode ser copiado. |
+| G10 | Métricas com um departamento | Valem as definições do painel publicado. |
+| G11 | Semana completa na `dim_date` | `days_in_week` e `is_complete_week`. |
+| G12 | Três áreas na gold | `features/`, `models/` e `metrics/`. |
+| G13 | `household` da base comum | `dim_household` sem o -1. |
+| G14 | Base comum como views | `sql/gold/base/*.sql`, em ordem pelo prefixo. |
+| G15 | O que saiu das cópias do RAG | Decorador de log, ferramentas do chat e cache em memória. |
+| G16 | Tabelas a mais em `models/` | `rfm_segment_profile`; `rfm_k_evaluation` sem `passed`. |
+| G17 | Percentuais 0–100 nos modelos | A conversão para fração é da exportação. |
+| G18 | Ambiente | `narwhals` travado; `requirements.txt` regerado com `pip freeze`. *Substituída em parte pela G58 e pela G59.* |
+| G19 | Detalhes de implementação | `spend_window`; só `execute` depois de `fetchone()` no DuckDB 2.0. |
+| G20 | Idempotência pelo conteúdo ordenado | Execuções comparadas pelas tabelas ordenadas. |
+| G21 | Variável = valor original | Padronizar é etapa do modelo, não da feature. |
+| G22 | Segmento do backtest do CLV | Limitação conhecida: fica fora de `clv_features`. |
+| G23 | Atributos do produto e dois grãos de cesta | `sales_item` ganha atributos; entram `basket_department` e `basket`. |
+| G24 | Macros | Toda razão por macro; nenhum `/` nos SQL das métricas. |
+| G25 | Métricas sem arredondar | Em fração (0–1); arredondar é da exportação. |
+| G26 | Auxiliares não gravadas | Nome com `_` em `sql/gold/metrics/`. |
+| G27 | Parâmetros das métricas | Seção `gold.metricas`, como variáveis do DuckDB. |
+| G28 | Execução em etapas | `--etapa modelos` ou `--etapa metricas`. |
+| G29 | Memória | `_item` enxuta e auxiliares liberadas depois do último uso. |
+| G30 | Atributos de departamento | Definidos uma vez em `department_segment`. |
+| G31 | Ordem das linhas | Fica para a exportação. |
+| G32 | `layout.py` sem mudança | Copiado só com o cabeçalho de origem. |
+| G33 | Um processo por etapa da gold | A memória volta ao sistema entre modelos e métricas. |
+| G34 | Exportação: um SQL por arquivo | Só renomeia, arredonda e ordena. |
+| G35 | Descrição do modelo sem "do RAG" | Única diferença com o gabarito, explicada. |
+| G36 | Manifest 5.0 | Commit do lakehouse, versões da silver e `base_hash`. |
+| G37 | `faturamento_tempo_<periodo>.json` | Substitui o `cubo_faturamento.json`. |
+| G38 | Contratos | 19 copiados sem mudança e 2 gerados. |
+| G39 | Pastas da exportação em `paths` | `export`, `contratos`, `painel_publicado`. *Substituída em parte pela G44.* |
+| G40 | Conferência (`reconcile`) | Caminho 1 linha a linha contra o gabarito; caminho 2 por SQL próprio. |
+| G41 | Silver sintética dos testes | Desconto com fator por perfil, para o teste de desconto rodar. |
+| G42 | Comando único do pipeline | `python -m src.pipeline`: as 5 etapas em ordem, cada uma num processo. |
+| G57 | Escolha de etapas | `--etapas`, sempre na ordem do pipeline, conferindo as tabelas puladas. |
+| G58 | Dependências portáveis e CI | `requirements.txt` só com o que o código usa; CI em Linux com Python 3.13. |
+| G59 | `constraints.txt` | Versões de todas as dependências, para reproduzir a gold byte a byte. |
+| G60 | Registro de rodadas | `lake/_controle/pipeline_runs`: uma linha por etapa de cada rodada. |
+| G43 | O painel v4 é um consumidor | Lê `export/painel_v4/`; os JSONs com contrato são a interface. |
+| G44 | Gabarito congelado do painel v3 | A conferência compara com a tag `v3-rag`, não com a pasta viva. |
+| G45 | Bloco "Quem acionar" | `crm_capacity`: lista do CRM por capacidade. *Revisada pela G48.* |
+| G46 | Bloco "Onde agir no mix" | `department_quadrant`: quadrantes de participação × crescimento. |
+| G47 | Decisões pequenas da v4.1 | Amostra pequena, nomes em português, recortes pequenos. |
+| G48 | Dois objetivos no bloco 1 | `pauses` e `value`, cada um comparado com a regra simples na métrica dele. |
+| G49 | Calibração no teste | Pausas esperadas × reais no teste, lidas pelo painel. |
+| G50 | Gold idêntica entre rodadas | Somas de DOUBLE em `DECIMAL(38,12)`. |
+| G51 | Vazamento de cesta | Pares A→B: clientes que compram A com frequência e nunca levam B. |
+| G52 | Valor potencial é teto | Não é causal nem lucro; o painel diz "até". |
+| G53 | Teste histórico na foto 85 | Adoção nas semanas 86–101, ajustada por atividade, com bootstrap por cliente. |
+| G54 | Decisões pequenas da v5 | Nomes, grade completa, exportação e contrato 5.2. |
+| G55 | Pares de condição e exclusão | B de grupo só com A do mesmo grupo; tabaco e saúde nunca são B. |
+| G56 | Sazonalidade e diversidade | B sazonal (acima de 20%) fora; no máximo 1 par por B nas campanhas. |
+
+---
+
 ## To-do e pendências (atualizado em 04/11/2026)
 
 **A fazer (na ordem):**
@@ -36,7 +161,7 @@
 
 ---
 
-## L1. Lakehouse de verdade: Delta Lake em todas as camadas (decidido em 28/10/2026; bronze incluída na mesma data)
+## L1. Lakehouse de verdade: Delta Lake em todas as camadas (decidido em 28/10/2026; bronze incluída na mesma data) — *leitura substituída em parte pela B14 (sem a extensão `delta`)*
 - **Decisão:** **bronze, silver e gold** são gravadas em **Delta Lake** (biblioteca `deltalake` para gravar; extensão `delta` do DuckDB para ler, com `delta_scan`). Padronizar o formato em todas as camadas, como no padrão do Databricks.
 - **Bronze em Delta:** cada carga entra com `_data_carga` como **coluna de partição**. Rodar de novo no mesmo dia **substitui só a partição daquele dia** (idempotência). Uma carga que falha no meio **não é gravada** (transação do Delta), o que substitui a regra manual de apagar a pasta.
 - **Por quê:** sem um formato de tabela, o projeto seria um *data lake em camadas medalhão*, não um lakehouse. O Delta acrescenta o que define um lakehouse:
@@ -91,7 +216,7 @@ Refazer toda a arquitetura de dados do painel BI de varejo no padrão **lakehous
 - **Decisão:** a base da Dunnhumby entra inteira, de uma vez.
 - **Por quê:** começar simples. A carga incremental (simular semanas chegando) fica para depois, como evolução.
 
-### B2. Motor: DuckDB
+### B2. Motor: DuckDB — *substituída em parte pela L1 (grava em Delta, não em Parquet)*
 - **Decisão:** a bronze lê os CSVs e grava em Parquet com o DuckDB, não com o pandas.
 - **Por quê:** o DuckDB processa sem carregar o arquivo inteiro na RAM. O pandas carrega tudo em memória (o DataFrame vive na RAM), e o notebook já ficou sem memória antes.
 
@@ -109,7 +234,7 @@ Refazer toda a arquitetura de dados do painel BI de varejo no padrão **lakehous
 - `_data_carga`: data e hora da carga.
 - **Por quê:** saber de onde cada linha veio e quando, mesmo meses depois.
 
-### B5. Tabela de controle das cargas
+### B5. Tabela de controle das cargas — *substituída em parte pela B13 (controle em Delta)*
 Uma linha por arquivo carregado, em `lake/bronze/_controle_cargas.parquet`:
 
 | Coluna | O que guarda |
@@ -137,7 +262,7 @@ Uma linha por arquivo carregado, em `lake/bronze/_controle_cargas.parquet`:
 - **Decisão:** entram transaction_data, product, hh_demographic, campaign_table, campaign_desc, coupon e coupon_redempt. **Fica fora o `causal_data`.**
 - **Por quê:** o `causal_data` (encarte e ponta de gôndola) é enorme e está fora do escopo atual.
 
-### B10. Histórico de cargas guardado
+### B10. Histórico de cargas guardado — *substituída em parte pela L1 (partição Delta, não pasta de Parquet)*
 - **Decisão:** cada carga é guardada como uma **partição** da tabela Delta (`_data_carga = AAAA-MM-DD`). Nada de cargas anteriores é sobrescrito. *(Atualizado pela L1: antes eram pastas de Parquet.)*
 - **Por quê:** é o padrão da arquitetura, mesmo sem uso imediato. Guarda o histórico, permite auditar e reprocessar, e é a base da carga incremental (projeto da NBA).
 - **Consequência para a silver:** ela lê a **carga mais recente** de cada tabela, ou uma carga específica quando for preciso reprocessar.
@@ -317,7 +442,7 @@ retail-lakehouse/
 | `bridge_coupon_product` | coupon | um cupom × um produto (um cupom vale para vários produtos) |
 | `fact_coupon_redemption` | coupon_redempt | um resgate de cupom |
 
-### S3. Qualidade: nada é apagado em silêncio
+### S3. Qualidade: nada é apagado em silêncio — *regras propostas substituídas pela S9*
 - **Decisão:** toda linha que falhar numa regra vai para uma tabela de **rejeitados** (`silver/_rejected/<tabela>`) com o **motivo**, e a contagem entra no controle. A silver nunca "some" com uma linha sem registrar.
 - **Por quê:** auditoria e confiança. Dá para responder "quantas linhas saíram e por quê".
 - **Limite de alarme (proposta):** se mais de 1% das linhas de uma tabela forem rejeitadas, o pipeline para com erro, porque provavelmente a regra ou o arquivo estão errados.
@@ -331,7 +456,7 @@ retail-lakehouse/
 - **Integridade entre tabelas:** todo `product_id` da `fact_sales` existe na `dim_product`, e o mesmo para loja e cliente. Os órfãos são contados e registrados.
 - **Duplicatas:** linhas idênticas na `fact_sales` são contadas e decididas caso a caso, porque podem ser compras legítimas repetidas.
 
-### S4. Tipos
+### S4. Tipos — *substituída em parte pela A2 (dinheiro em `decimal(18,4)`)*
 - **Decisão (proposta):** a conversão de texto para os tipos certos acontece aqui. IDs como inteiro (`basket_id` como `bigint`, porque é um número grande), dinheiro como `decimal(10,2)`, `quantity` como inteiro e datas como `date`. **Códigos que parecem número mas são código** (`coupon_upc`) continuam como texto, para não perder zeros à esquerda.
 
 ### S5. Gabarito
@@ -353,17 +478,17 @@ retail-lakehouse/
 
 | # | Decisão em aberto | Proposta |
 |---|---|---|
-| P1 | Lista de tabelas (S2) | confirmar a tabela de S2, com `dim_household` e `bridge_coupon_product` |
+| P1 | Lista de tabelas (S2) | confirmar a tabela de S2, com `dim_household` e `bridge_coupon_product` *(substituída em parte pela S7: marketing fora da silver)* |
 | P2 | Produto, loja ou cliente da venda que não existe na dimensão (órfão) | **membro "desconhecido"** (id -1) na dimensão em vez de rejeitar a venda: o faturamento total não muda e o órfão fica visível e contado |
 | P3 | Onde fica a demografia | colunas na `dim_household`, vazias para quem não tem, mais `has_demographics` (verdadeiro/falso) |
 | P4 | `dim_date` | data-base 2016-01-01 (igual ao projeto anterior, para o gabarito bater); colunas: `date`, `day`, `week_no`, `month`, `year`, `day_of_cycle` (1 a 7, **sem nome de dia**, porque o calendário é reconstruído) |
-| P5 | Tipos (S4) | `bigint` para IDs; `decimal(10,2)` para dinheiro; `integer` para `quantity`; `trans_time` vira `hour` e `minute` inteiros; códigos (`coupon_upc`) continuam texto |
+| P5 | Tipos (S4) | `bigint` para IDs; `decimal(10,2)` para dinheiro; `integer` para `quantity`; `trans_time` vira `hour` e `minute` inteiros; códigos (`coupon_upc`) continuam texto *(substituída em parte pela A2: dinheiro em `decimal(18,4)`)* |
 | P6 | Limite de rejeição | 1% por tabela para o pipeline parar |
 | P7 | Formato da silver | ~~Parquet simples~~ **Substituída em 28/10/2026 pela L1 (Delta Lake na silver e na gold).** |
 | P8 | Como a silver roda | **reconstrução completa** a cada execução, a partir da carga mais recente da bronze (base pequena, mais simples e idempotente) |
 | — | Regras de qualidade (S3), duplicatas e outliers | **só depois do perfil da bronze (S0)**: a regra nasce do dado |
 
-### S7. Marketing ~~modelado na silver (opção A)~~ — **substituída em 28/10/2026**
+### S7. Marketing ~~modelado na silver (opção A)~~ — **substituída em 28/10/2026** *(substituída pela nova decisão abaixo, efeito da R1)*
 - ~~Campanhas e cupons entram na silver (`context/marketing/`), porque o chat usava essas tabelas.~~
 - **Nova decisão:** com o chat fora (R1), nenhum consumidor usa campanhas e cupons. As 4 tabelas de marketing ficam **só na bronze** e entram na silver quando algum consumidor precisar (o dado já está guardado).
 
@@ -584,7 +709,7 @@ retail-lakehouse/
   - **`rfm_segment_profile`**, que não estava na spec, guarda o perfil por segmento (% de clientes e % do faturamento, os 35% / 71%);
   - a `rfm_k_evaluation` ficou sem a coluna `passed`, porque calculá-la repetiria a regra do K fora do modelo; a regra e os K que passaram ficam no texto `metodo_escolha_k` do `model_summary`.
 - **G17. Percentuais nos modelos ficam em 0–100,** como no RAG (é a escala que o código usa, ex.: diferença de 1 pp). A conversão para fração (contratos do painel) acontece na exportação (3c).
-- **G18. Ambiente:**
+- **G18. Ambiente:** *(substituída em parte pela G58 e pela G59: o `requirements.txt` não é mais o `pip freeze`)*
   - além das 5 bibliotecas da G6, o `narwhals` (dependência do statsmodels) foi travado na versão do RAG (2.26.0);
   - o `requirements.txt` foi regerado com `pip freeze`.
 - **G19. Detalhes de implementação:**
@@ -686,7 +811,7 @@ retail-lakehouse/
 - **G38. Contratos (ponto 2 da spec):**
   - os 19 contratos dos arquivos que ficam foram copiados para `contracts/` sem mudança (conferido byte a byte);
   - os 2 novos (`faturamento_tempo`, `manifest` 5.0) foram gerados a partir dos do painel por um script, só com as mudanças acima.
-- **G39. Pastas da exportação em `paths`, não na seção `gold`:**
+- **G39. Pastas da exportação em `paths`, não na seção `gold`:** *(substituída em parte pela G44: caminho do gabarito)*
   - `paths.export`, `paths.contratos` e `paths.painel_publicado`, porque `paths` é a seção que o `carregar_config` resolve a partir da pasta do config (os testes usam uma pasta temporária);
   - ~~o `config.example.yaml` leva o caminho relativo `../retail-bi-dashboard/site/data`~~ → substituído pela G44 (03/11/2026): `paths.painel_publicado` aponta para `data/gabarito/painel_v3`;
   - versão do contrato e limite de bytes ficam em `gold.exportacao`; gabaritos e exceções, em `gold.conferencia`;
@@ -727,11 +852,26 @@ retail-lakehouse/
   - **Segurança ao pular:** se bronze ou silver ficam de fora antes de uma etapa escolhida, as tabelas Delta delas (as do config: `bronze.tabelas`, `silver.clean` e `silver.context`) têm de existir no lake. Se faltar alguma, nada roda e o código é 1, com a lista do que falta.
   - **Rastro:** as etapas da rodada vão para os processos filhos em `PIPELINE_ETAPAS`, e a exportação grava `pipeline_etapas` no manifest (nulo quando a exportação roda fora do pipeline). O campo é opcional no `manifest.schema.json`: o contrato 5.1 continua aceitando manifests sem ele.
   - **Regra de trabalho** (no `CLAUDE.md`): durante o desenvolvimento, rodar só as etapas que mudaram; a rodada completa só antes de cada commit de entrega.
+  - **Duração por etapa (03/12/2026):** passa a ser medida pela tabela `lake/_controle/pipeline_runs` (G60), uma linha por etapa de cada rodada, e não mais só pelo resumo do terminal. Os 462 s e 593 s acima vieram do resumo, antes da tabela existir.
 - **G58. Dependências portáveis e CI de testes (pedido do Caio, 03/12/2026).**
   - **Por quê:** o `requirements.txt` era o `pip freeze` do Windows, com Jupyter e `pywinpty` (só Windows); não instalava em Linux nem dizia o que o código usa de fato.
   - **Como:** `requirements.txt` só com os 14 pacotes que o código e os testes importam, nas versões do venv de hoje (G5, G6). `requirements-dev.txt` inclui o `requirements.txt` e traz o resto do freeze antigo (Jupyter e transitivas), com `pywinpty` marcado `sys_platform == "win32"`.
   - **CI:** `.github/workflows/testes.yml` roda `pytest` em `ubuntu-latest` com Python 3.13 a cada push e pull request na `main`, instalando só o `requirements.txt`. Os testes usam dados sintéticos e o `config.example.yaml`, então não precisam da base.
   - **Decisões pequenas (Claude):** as dependências transitivas não ficam travadas no `requirements.txt` (o pip resolve; no Linux/3.13 a simulação resolveu `python-dateutil` 4.0.0, contra 3.0.0 no venv). Se isso mudar algum resultado, travar a transitiva. O ambiente de referência dos números continua o Windows com Python 3.14.7.
+- **G59. `constraints.txt`: versões de todas as dependências (pedido do Caio, 03/12/2026; completa a G58).**
+  - **Por quê:** a G58 deixou as dependências transitivas soltas, e uma versão diferente de uma delas pode mudar a gold. Para reproduzir a gold byte a byte, todas as versões precisam ser as do ambiente de referência.
+  - **Como:** `constraints.txt` = `pip freeze` do venv de referência (Windows, Python 3.14.7) sem o que só existe no Windows (`pywinpty`). Instalação reprodutível: `pip install -r requirements.txt -c constraints.txt`. O constraints só trava versões, não instala nada a mais: o que entra continua sendo o `requirements.txt`. A CI passa a instalar assim.
+  - **Conferido:** a simulação da instalação para Linux com Python 3.13 (`pip install --dry-run`) resolve com todas as versões do constraints.
+  - **Limite:** byte a byte vale para o mesmo sistema e o mesmo Python. A CI roda os testes em Linux com Python 3.13, que conferem regras e contratos sobre dados sintéticos, não a gold real.
+- **G60. Registro de rodadas: `lake/_controle/pipeline_runs` (pedido do Caio, 03/12/2026; complementa a G42 e a G57).**
+  - **O que é:** tabela Delta com uma linha por etapa de cada rodada do `python -m src.pipeline`, gravada (append) ao fim de cada etapa, inclusive quando ela falha. Etapa pulada (`--etapas`) ou que não rodou por erro anterior não ganha linha; `etapas_rodada` diz quais foram pedidas.
+  - **Colunas:** `rodada_id` (uuid da rodada), `etapas_rodada`, `etapa`, `inicio`, `fim` (com o fuso do config, como os outros controles), `duracao_s`, `status` (`sucesso` ou `erro`), `codigo_saida`, `linhas_gravadas`, `commit` e `commit_sujo` (há mudança não commitada).
+  - **Linhas gravadas,** lidas do controle que a própria etapa grava, só as linhas desta rodada (hora ≥ início da etapa) e com status `sucesso`: bronze = `linhas_gravadas` do `_controle_cargas`; silver = `linhas_saida` do `_controle_silver` (sem os rejeitados); gold = `linhas` do `_controle_gold`; export = soma das `linhas` dos arquivos no manifest, se a exportação deu certo e o manifest é desta rodada; reconcile = nulo (só lê). Numa etapa com erro, contam as tabelas que ela gravou antes de falhar.
+  - **Decisões pequenas (Claude):**
+    - **Quem grava é `src.registro_rodadas`, num processo próprio,** chamado pelo pipeline depois de cada etapa. Assim o processo que orquestra continua sem importar `pyarrow` e `deltalake` (G42) e não soma memória às etapas.
+    - **Falha no registro para o pipeline,** como uma etapa com erro (código 1, "erro no registro da rodada"). Uma rodada sem rastro seria uma linha sumindo em silêncio.
+    - **Nomes de coluna em português,** como os outros controles (`_controle_cargas`, `_controle_silver`, `_controle_gold`); a regra 6 vale para as tabelas de dado.
+    - **`espiar.py` lê a camada `_controle`:** `python scripts/espiar.py _controle/pipeline_runs`, com a rodada mais recente primeiro.
 - **G43. O painel v4 é um consumidor do lakehouse** (decisão do Caio, 30/10/2026). Atualiza R1 e a pendência "como o painel passa a ler da nova arquitetura".
   - **Onde fica:** o painel v4 continua no repositório `retail-bi-dashboard` e lê os JSONs de `export/painel_v4/` deste projeto. Eles são a interface, com os contratos de `contracts/`, versão 5.0.
   - **Somente leitura:** este projeto continua sem alterar o `retail-bi-dashboard` (regra 5 do `CLAUDE.md`).

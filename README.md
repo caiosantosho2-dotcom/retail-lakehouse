@@ -52,7 +52,7 @@ O registro completo, com o porquê de cada decisão, está em [`docs/decisoes_ar
 | Gabaritos fixos, recalculados da silver por SQL próprio | **20 de 20** | idem |
 | Arquivos sem equivalente no gabarito (`faturamento_tempo`, quadrantes, acionamento do CRM) | Iguais ao SQL próprio: 11.144 linhas de `faturamento_tempo`, 607 de quadrantes e 180 de 180 contas de `acionamento_crm` | idem |
 | Modelos × projeto original | **80 de 80 números** | Na construção (29 e 30/10/2026), ver abaixo |
-| Testes automatizados, com dados sintéticos | **210 passam**, também na CI (Linux, Python 3.13) a cada push e pull request na `main` | `python -m pytest -q` |
+| Testes automatizados, com dados sintéticos | **217 passam**, também na CI (Linux, Python 3.13) a cada push e pull request na `main` | `python -m pytest -q` |
 
 **Sobre o 80 de 80:** essa comparação incluiu segmentos cliente a cliente, AUC, CLV e teste de desconto, e está em [`docs/validacao/fase3a_gold.md`](docs/validacao/fase3a_gold.md) e [`fase3b_gold.md`](docs/validacao/fase3b_gold.md). Ela não faz parte do comando de conferência, porque dependia do projeto original. Os resultados dos modelos continuam cobertos a cada execução pelos arquivos `lab_*.json`, que entram na comparação com o gabarito.
 
@@ -79,8 +79,8 @@ Testado no Windows com Python 3.14.7; os testes também rodam na CI em Linux com
 # 1. Ambiente isolado com as versões travadas
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-pip install -r requirements.txt        # só o que o código e os testes usam
-pip install -r requirements-dev.txt    # opcional: Jupyter, para os notebooks
+pip install -r requirements.txt -c constraints.txt   # o que o código e os testes usam, nas versões do ambiente de referência
+pip install -r requirements-dev.txt                   # opcional: Jupyter, para os notebooks
 
 # 2. Configuração local (o config.yaml fica fora do git)
 Copy-Item config.example.yaml config.yaml
@@ -110,10 +110,13 @@ python -m src.pipeline --etapas gold,export,reconcile
 
 Se uma etapa pulada deixou de gravar no lake alguma tabela que as seguintes leem, nada roda e o código de saída é 1, com a lista do que falta.
 
+Cada etapa que roda, com sucesso ou erro, ganha uma linha na tabela Delta `lake/_controle/pipeline_runs` (G60): início, fim, duração, status, linhas gravadas e o commit do código. Para ver as últimas: `python scripts/espiar.py _controle/pipeline_runs`.
+
 Os JSONs ficam em `export/painel_v4/`. Outros comandos úteis:
 
 ```powershell
 python -m pytest -q                                                  # testes; não precisam dos dados reais
+python scripts/espiar.py _controle/pipeline_runs                     # últimas rodadas do pipeline, etapa por etapa
 python scripts/espiar.py silver/context/sales/fact_sales contagem    # inspeciona uma tabela pelo terminal
 ```
 
@@ -146,6 +149,10 @@ scripts/    espiar.py, para inspecionar tabelas pelo terminal
 notebooks/  perfil da bronze e tour do lakehouse
 docs/       decisões, specs e relatórios de validação
 ```
+
+- `requirements.txt` traz só o que o código e os testes usam; `requirements-dev.txt` acrescenta o Jupyter.
+- `constraints.txt` trava a versão de todas as dependências do ambiente de referência (Windows, Python 3.14.7). Para reproduzir a gold byte a byte, instalar com `pip install -r requirements.txt -c constraints.txt`. A CI instala assim (G59).
+- `.mcp.json` é a configuração do Claude Code para Windows; não é necessária para rodar o projeto.
 
 ## Licença
 

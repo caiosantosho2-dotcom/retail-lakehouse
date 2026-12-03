@@ -1,5 +1,6 @@
 # Roda os testes (dados sintéticos, sem a base real) a cada push e pull request na main.
-# Instala só o requirements.txt: confirma que as dependências do código são portáveis.
+# Instala só o requirements.txt, com as versões travadas do constraints.txt (G59): confirma que as dependências
+# do código são portáveis e roda com as mesmas versões do ambiente de referência.
 name: testes
 
 on:
@@ -17,10 +18,12 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            constraints.txt
       - name: Instalar dependências
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -c constraints.txt
       - name: Testes
         run: python -m pytest -q
