@@ -727,6 +727,11 @@ retail-lakehouse/
   - **Segurança ao pular:** se bronze ou silver ficam de fora antes de uma etapa escolhida, as tabelas Delta delas (as do config: `bronze.tabelas`, `silver.clean` e `silver.context`) têm de existir no lake. Se faltar alguma, nada roda e o código é 1, com a lista do que falta.
   - **Rastro:** as etapas da rodada vão para os processos filhos em `PIPELINE_ETAPAS`, e a exportação grava `pipeline_etapas` no manifest (nulo quando a exportação roda fora do pipeline). O campo é opcional no `manifest.schema.json`: o contrato 5.1 continua aceitando manifests sem ele.
   - **Regra de trabalho** (no `CLAUDE.md`): durante o desenvolvimento, rodar só as etapas que mudaram; a rodada completa só antes de cada commit de entrega.
+- **G58. Dependências portáveis e CI de testes (pedido do Caio, 03/12/2026).**
+  - **Por quê:** o `requirements.txt` era o `pip freeze` do Windows, com Jupyter e `pywinpty` (só Windows); não instalava em Linux nem dizia o que o código usa de fato.
+  - **Como:** `requirements.txt` só com os 14 pacotes que o código e os testes importam, nas versões do venv de hoje (G5, G6). `requirements-dev.txt` inclui o `requirements.txt` e traz o resto do freeze antigo (Jupyter e transitivas), com `pywinpty` marcado `sys_platform == "win32"`.
+  - **CI:** `.github/workflows/testes.yml` roda `pytest` em `ubuntu-latest` com Python 3.13 a cada push e pull request na `main`, instalando só o `requirements.txt`. Os testes usam dados sintéticos e o `config.example.yaml`, então não precisam da base.
+  - **Decisões pequenas (Claude):** as dependências transitivas não ficam travadas no `requirements.txt` (o pip resolve; no Linux/3.13 a simulação resolveu `python-dateutil` 4.0.0, contra 3.0.0 no venv). Se isso mudar algum resultado, travar a transitiva. O ambiente de referência dos números continua o Windows com Python 3.14.7.
 - **G43. O painel v4 é um consumidor do lakehouse** (decisão do Caio, 30/10/2026). Atualiza R1 e a pendência "como o painel passa a ler da nova arquitetura".
   - **Onde fica:** o painel v4 continua no repositório `retail-bi-dashboard` e lê os JSONs de `export/painel_v4/` deste projeto. Eles são a interface, com os contratos de `contracts/`, versão 5.0.
   - **Somente leitura:** este projeto continua sem alterar o `retail-bi-dashboard` (regra 5 do `CLAUDE.md`).
