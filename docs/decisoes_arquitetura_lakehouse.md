@@ -722,7 +722,7 @@ retail-lakehouse/
 
     A bronze grava a carga do dia (partição `_data_carga` de hoje), e a silver e a gold são reconstruídas a partir dela. A conferência saiu igual à da 3c: 42 de 43 arquivos idênticos, 0 diferenças sem explicação e 20 de 20 gabaritos.
 - **G57. Pipeline com escolha de etapas (pedido do Caio, 25/11/2026; complementa a G42).**
-  - **Por quê:** o pipeline completo leva cerca de 12 minutos, e numa mudança só da gold a bronze e a silver rodam à toa.
+  - **Por quê:** numa mudança só da gold, a bronze e a silver rodam à toa. O pipeline leva de 8 a 12 minutos num notebook: na v5, a rodada completa levou cerca de 462 s e a rodada só com `gold,export,reconcile` cerca de 593 s. Ou seja, a variação entre rodadas no notebook foi maior que o tempo economizado ao pular bronze e silver (texto alinhado com o medido em 03/12/2026; antes dizia "cerca de 12 minutos" para a rodada completa).
   - **Como:** `python -m src.pipeline --etapas gold,export,reconcile`. As etapas são `bronze`, `silver`, `gold`, `export` e `reconcile` e rodam sempre nessa ordem; a ordem digitada não importa. Sem a opção, roda tudo, como antes. Nome desconhecido é erro de uso.
   - **Segurança ao pular:** se bronze ou silver ficam de fora antes de uma etapa escolhida, as tabelas Delta delas (as do config: `bronze.tabelas`, `silver.clean` e `silver.context`) têm de existir no lake. Se faltar alguma, nada roda e o código é 1, com a lista do que falta.
   - **Rastro:** as etapas da rodada vão para os processos filhos em `PIPELINE_ETAPAS`, e a exportação grava `pipeline_etapas` no manifest (nulo quando a exportação roda fora do pipeline). O campo é opcional no `manifest.schema.json`: o contrato 5.1 continua aceitando manifests sem ele.

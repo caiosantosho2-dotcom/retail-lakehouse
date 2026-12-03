@@ -100,7 +100,7 @@ Remove-Item -Recurse -Force "$env:TEMP\painel_v3"
 python -m src.pipeline
 ```
 
-O pipeline leva de 3 a 6 minutos, com pico de memória medido em torno de 900 MB. Ele para no primeiro erro com código 1 e mostra o tempo e o status de cada etapa. Sem o gabarito, as etapas até a exportação rodam, mas a conferência falha de propósito em vez de passar.
+O pipeline leva de 8 a 12 minutos num notebook (medido na v5: cerca de 462 s na rodada completa e 593 s só com `gold,export,reconcile`), com pico de memória medido em torno de 900 MB. Ele para no primeiro erro com código 1 e mostra o tempo e o status de cada etapa. Sem o gabarito, as etapas até a exportação rodam, mas a conferência falha de propósito em vez de passar.
 
 Para rodar só parte do pipeline, use `--etapas` (G57): as etapas são `bronze`, `silver`, `gold`, `export` e `reconcile`, e rodam sempre nessa ordem. Numa mudança só da gold, por exemplo:
 
